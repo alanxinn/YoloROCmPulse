@@ -1,0 +1,282 @@
+#pragma once
+#include "cli.hpp"
+#include "metrics.hpp"
+#include "assets.hpp"
+#include "checkpoint.hpp"
+struct Trainer {
+    Args &args;
+    fs::path base;
+    void execute(Device &dev) {
+        auto &a = args;
+        bool only = a.mode == "val";
+        require(only || a.mode == "train", "specify train or val");
+        Str model = a.get("model", "yolo26n" + tasks.at(a.task.empty() ? "detect" : a.task).suffix + ".pt");
+        fs::path file = model;
+        if (!fs::exists(file) && fs::is_regular_file(base / "weights" / file))
+            file = base / "weights" / file;
+        bool full = file.extension() == ".ckpt", safe = file.extension() == ".safetensors",
+             resume = a.flag("resume");
+        require(!resume || full, "resume=True needs model=last.ckpt");
+        checkpoint::State state;
+        if (full || safe)
+            state = checkpoint::load(file);
+        Str architecture = full || safe ? state.model + ".yaml" : model;
+        unique_ptr<checkpoint::Archive> renamed;
+        if (file.extension() == ".pt" && fs::exists(file) && !file.filename().string().starts_with("yolo")) {
+            renamed = make_unique<checkpoint::Archive>(file);
+            require(
+                !renamed->architecture.empty(),
+                "missing model YAML in checkpoint, use model=<architecture>.yaml pretrained=<weights>.pt");
+            architecture = renamed->architecture + ".yaml";
+        }
+        Architecture arch(base, architecture);
+        require(a.task.empty() || arch.task == a.task, "task/model mismatch");
+        auto task = arch.task;
+        Str data = a.get("data", full || safe ? state.data : tasks.at(task).data);
+        int seed = a.integer("seed", 0), S = a.integer("imgsz", task == "classify" ? 224 : 640),
+            epochs = a.integer("epochs", 100), batch = a.integer("batch", 16);
+        require(S >= 32 && S <= 4096 && S % 32 == 0 && epochs > 0 && batch > 0 && batch <= 1024,
+                "imgsz must be a multiple of 32, batch/epochs positive");
+        Dataset ds(base, data, task);
+        ds.hsv_h = a.real("hsv_h", ds.hsv_h);
+        ds.hsv_s = a.real("hsv_s", ds.hsv_s);
+        ds.hsv_v = a.real("hsv_v", ds.hsv_v);
+        ds.fliplr = a.real("fliplr", ds.fliplr);
+        ds.mixup = a.real("mixup", 0);
+        ds.mosaic = a.real("mosaic", 1);
+        float frac = a.real("fraction", 1);
+        require(frac > 0 && frac <= 1, "fraction must be in (0,1]");
+        ds.train.resize(max<size_t>(1, round(ds.train.size() * frac)));
+        auto sortedTrain = ds.train;
+        mt19937 rng(seed);
+        Graph g(dev, seed);
+        Network net(g, arch, ds.nc, ds.nk, ds.dim);
+        g.begin(false);
+        auto init = g.tensor(1, 3, 64, 64, false);
+        GPU(hipMemset(init.x, 0, init.size() * 4));
+        net.forward(init);
+        int64_t params = 0;
+        for (auto &[name, p] : g.params)
+            if (p.t.g)
+                params += p.t.size();
+        cout << arch.id << " " << task << " trainable=" << params << endl;
+        if ((file.extension() == ".pt" && !a.get("pretrained").ends_with(".pt") &&
+             a.flag("pretrained", true)) ||
+            a.get("pretrained").ends_with(".pt")) {
+            auto from = a.get("pretrained").ends_with(".pt") ? fs::path(a.get("pretrained")) : file;
+            if (!fs::exists(from))
+                from = base / "weights" / from;
+            if (!fs::exists(from) && from.filename() == arch.id + ".pt" && model == arch.id + ".pt")
+                from = checkpoint::official(base, arch);
+            require(fs::exists(from), "missing official weight " + from.string() +
+                                          ". Put the .pt in weights/ or specify a local file.");
+            if (!renamed || from != file)
+                renamed = make_unique<checkpoint::Archive>(from);
+            renamed->load(g, ds.nc != arch.cfg["nc"].as<int>());
+            renamed.reset();
+        } else if (full || safe)
+            checkpoint::load(file, &g, false);
+        else
+            require(file.extension() == ".yaml" || file.extension() == ".pt",
+                    "model must be YAML, .pt, .ckpt or .safetensors");
+        Str amp = a.get("amp", "True");
+        for (char &c : amp)
+            c = tolower(c);
+        require(set<Str>{"true", "false", "fp16", "fp32", "bf16", "1", "0"}.contains(amp), "unsupported amp");
+        int precision = amp == "true" || amp == "fp16" || amp == "1" ? 16 : amp == "bf16" ? 17 : 0;
+        Loss loss{g, ds};
+        loss.dlog = a.real("dlog", 1);
+        loss.dgrad = a.real("dgrad", .5);
+        loss.dlam = a.real("dlam", 1);
+        loss.angleGain = a.real("angle", 1);
+        loss.rleGain = a.real("rle", 1);
+        loss.boxGain = a.real("box", 7.5);
+        loss.dflGain = a.real("dfl", 1.5);
+        loss.clsGain = a.real("cls", .5);
+        loss.poseGain = a.real("pose", 12);
+        loss.kobj = a.real("kobj", 1);
+        auto validate = [&]() {
+            Metrics metrics(ds);
+            double total = 0;
+            g.precision = 0;
+            loss.scale = 1;
+            for (int j = 0; j < int(ds.val.size()); j += batch) {
+                auto b = ds.batch(ds.val, j, batch, S, false, rng);
+                g.begin(false);
+                auto p = net.forward(b.input(g));
+                auto report = loss.compute(p, b);
+                total += report.value * b.n;
+                metrics.update(g, b, p);
+                if (j == 0 || (j / batch + 1) % 100 == 0)
+                    cout << "val images=" << j + b.n << "/" << ds.val.size() << endl;
+            }
+            double value = total / ds.val.size(), score = metrics.score();
+            require(isfinite(score), "invalid metric");
+            cout << "val_loss=" << value << " " << metrics.label() << "=" << score << endl;
+            return pair{value, score};
+        };
+        if (only) {
+            validate();
+            return;
+        }
+        int freeze = a.integer("freeze", 0);
+        for (auto &[k, p] : g.params)
+            if (stoi(k.substr(6)) < freeze)
+                p.frozen = true;
+        Str optimizer = a.get("optimizer", resume ? state.optimizer : "auto");
+        Optimizer opt(g, optimizer, a.flag("ema", true));
+        opt.momentum = a.real("momentum", .937);
+        opt.decay = a.real("weight_decay", .0005);
+        opt.clip = a.real("clip", 10);
+        int nb = (ds.train.size() + batch - 1) / batch,
+            ac = a.integer("accumulate", max(1, a.integer("nbs", 64) / batch)),
+            patience = a.integer("patience", 100), period = a.integer("save_period", -1);
+        require(ac >= 1 && opt.momentum >= 0 && opt.momentum < 1 && opt.clip > 0,
+                "invalid optimizer options");
+        float lr0 = a.real("lr0", opt.kind == "AdamW" || opt.kind == "Adam" ? .001f : .01f),
+              lrf = a.real("lrf", .01f), warm = a.real("warmup_epochs", 3) * nb;
+        if (resume) {
+            require(state.optimizer == opt.kind, "optimizer mismatch");
+            checkpoint::load(file, &g, true);
+            opt.steps = state.steps;
+            istringstream stream(state.rng);
+            require(bool(stream >> rng), "bad RNG in checkpoint");
+        } else {
+            state = {};
+            state.lossScale = precision == 16 ? 128 : 1;
+            state.model = arch.id;
+            state.data = data;
+            state.optimizer = opt.kind;
+        }
+        require(epochs > state.epoch, "set epochs greater than saved epoch");
+        bool save = a.flag("save", true), val = a.flag("val", true);
+        fs::path dir = fs::path(a.get("project", (base / "runs" / task).string())) / a.get("name", "train");
+        if (resume && !a.v.contains("project") && !a.v.contains("name"))
+            dir = fs::absolute(file).parent_path().parent_path();
+        else if (!a.flag("exist_ok")) {
+            auto orig = dir;
+            for (int i = 2; fs::exists(dir); i++)
+                dir = orig.string() + to_string(i);
+        }
+        fs::create_directories(dir / "weights");
+        cout << "run=" << dir.string() << " optimizer=" << opt.kind << " precision="
+             << (precision == 16 ? "fp16"
+                 : precision     ? "bf16"
+                                 : "fp32")
+             << endl;
+        ofstream cfg(dir / (resume ? "resume.yaml" : "args.yaml"));
+        YAML::Node opts;
+        for (auto &[k, v] : a.v)
+            opts[k] = v;
+        opts["task"] = task;
+        opts["model"] = model;
+        opts["data"] = data;
+        opts["imgsz"] = S;
+        opts["epochs"] = epochs;
+        opts["batch"] = batch;
+        opts["optimizer"] = opt.kind;
+        cfg << opts << endl;
+        ofstream csv(dir / "results.csv", resume ? ios::app : ios::out);
+        if (csv.tellp() == 0)
+            csv << "epoch,steps,lr,train_loss,val_loss," << Metrics(ds).label()
+                << ",grad_norm,positives,seconds,used_MiB" << endl;
+        for (int ep = state.epoch; ep < epochs; ep++) {
+            auto started = chrono::steady_clock::now();
+            ds.train = sortedTrain;
+            shuffle(ds.train.begin(), ds.train.end(), rng);
+            if (epochs - ep <= a.integer("close_mosaic", 10))
+                ds.mosaic = 0;
+            float t = float(ep) / max(1, epochs - 1);
+            loss.ratio = .8f - .7f * t;
+            float lr = lr0 * (lrf + (1 - lrf) * (a.flag("cos_lr") ? .5f * (1 + cosf(t * M_PI)) : 1 - t));
+            int accum = 0;
+            double trainLoss = 0, norm = 0;
+            int positives = 0, updates = 0;
+            auto lastPrint = started;
+            g.precision = precision;
+            g.zero();
+            for (int i = 0; i < nb; i++) {
+                int pos = i * batch;
+                auto b = ds.batch(ds.train, pos, batch, S, a.flag("augment", true), rng);
+                g.begin(true);
+                loss.scale = opt.scale = state.lossScale;
+                auto p = net.forward(b.input(g));
+                auto report = loss.compute(p, b);
+                trainLoss += report.value * b.n;
+                positives += report.positives;
+                g.back();
+                auto now = chrono::steady_clock::now();
+                if (!i || now - lastPrint > chrono::seconds(45) || i + 1 == nb) {
+                    syncGPU();
+                    now = chrono::steady_clock::now();
+                    size_t free, total;
+                    GPU(hipMemGetInfo(&free, &total));
+                    double secs = chrono::duration<double>(now - started).count();
+                    cout << "train epoch=" << ep + 1 << "/" << epochs << " batch=" << i + 1 << "/" << nb
+                         << " images=" << pos + b.n << "/" << ds.train.size() << " loss=" << trainLoss / (pos + b.n)
+                         << " images/s=" << (pos + b.n) / secs << " used_MiB=" << ((total - free) >> 20) << endl;
+                    lastPrint = now;
+                }
+                accum++;
+                if (accum == ac || i + 1 == nb) {
+                    opt.lr = lr * min(1.f, float(ep * nb + i + 1) / max(1.f, warm));
+                    float gn = opt.step(accum);
+                    accum = 0;
+                    if (gn < 0) {
+                        state.lossScale = max(1.f, state.lossScale / 2);
+                        cerr << "AMP overflow, step skipped, scale=" << state.lossScale << endl;
+                        continue;
+                    }
+                    norm += gn;
+                    updates++;
+                    if (precision == 16 && opt.steps % 200 == 0)
+                        state.lossScale = min(65536.f, state.lossScale * 2);
+                }
+            }
+            syncGPU();
+            require(updates > 0, "no successful update");
+            trainLoss /= ds.train.size();
+            norm /= updates;
+            cout << "epoch " << ep + 1 << "/" << epochs << " train_loss=" << trainLoss
+                 << " grad_norm=" << norm << " steps=" << opt.steps << " positives=" << positives << endl;
+            pair<double, double> stats = {trainLoss, 0};
+            if (val) {
+                opt.swapEMA();
+                stats = validate();
+                opt.swapEMA();
+            }
+            float fitness = val ? (task == "depth" ? stats.second : -stats.second) : trainLoss;
+            bool improved = fitness < state.best;
+            if (improved) {
+                state.best = fitness;
+                state.stale = 0;
+            } else
+                state.stale++;
+            state.steps = opt.steps;
+            state.epoch = ep + 1;
+            ostringstream rr;
+            rr << rng;
+            state.rng = rr.str();
+            if (save) {
+                auto wd = dir / "weights";
+                checkpoint::save(wd / "last.ckpt", g, state, true);
+                if (improved)
+                    checkpoint::save(wd / "best.safetensors", g, state, false);
+                if (period > 0 && state.epoch % period == 0)
+                    checkpoint::save(wd / ("epoch" + to_string(state.epoch) + ".ckpt"), g, state, true);
+            }
+            size_t free, total;
+            GPU(hipMemGetInfo(&free, &total));
+            double secs = chrono::duration<double>(chrono::steady_clock::now() - started).count();
+            csv << ep + 1 << "," << opt.steps << "," << opt.lr << "," << trainLoss << ",";
+            if (val)
+                csv << stats.first;
+            csv << ",";
+            if (val)
+                csv << stats.second;
+            csv << "," << norm << "," << positives << "," << secs << "," << ((total - free) >> 20) << endl;
+            if (patience > 0 && state.stale >= patience)
+                break;
+        }
+    }
+};

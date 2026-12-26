@@ -1,0 +1,122 @@
+#pragma once
+#include "core.hpp"
+struct Optimizer {
+    Graph &g;
+    Str kind;
+    int steps = 0;
+    float lr = .001f, momentum = .937f, decay = .0005f, clip = 10, scale = 1, emaDecay = .9999f;
+    bool ema = true;
+    Optimizer(Graph &g, Str name, bool ema) : g(g), kind(name), ema(ema) {
+        if (kind == "auto")
+            kind = "AdamW";
+        require(set<Str>{"AdamW", "Adam", "SGD", "MuSGD"}.contains(kind), "unknown optimizer " + kind);
+        for (auto &[name, p] : g.params) {
+            int z = p.t.size();
+            if (p.t.g) {
+                p.m = g.persistent.alloc(z, true);
+                p.v = g.persistent.alloc(z, true);
+            }
+            if (ema) {
+                p.ema = g.persistent.alloc(z);
+                copygpu(p.ema, p.t.x, z);
+            }
+        }
+    }
+    void swapEMA() {
+        if (ema)
+            for (auto &[k, p] : g.params)
+                swap(p.t.x, p.ema);
+    }
+    float step(int accum) {
+        float *stats = g.tmp.alloc(1, true);
+        float inv = 1 / (scale * accum);
+        for (auto &[k, p] : g.params)
+            if (p.t.g && !p.frozen) {
+                auto t = p.t;
+                int groups = (t.size() + 255) / 256;
+                auto reduce = D(int i) {
+                    __shared__ float a[256];
+                    int j = threadIdx.x;
+                    float v = i < t.size() ? t.g[i] * inv : 0;
+                    a[j] = v * v;
+                    __syncthreads();
+                    for (int l = 128; l; l >>= 1) {
+                        if (j < l)
+                            a[j] += a[j + l];
+                        __syncthreads();
+                    }
+                    if (j == 0)
+                        atomicAdd(stats, a[0]);
+                };
+                kernel<<<groups, 256>>>(groups * 256, reduce);
+                GPU(hipGetLastError());
+            }
+        float norm = sqrtf(readgpu(stats, 1)[0]);
+        if (!isfinite(norm)) {
+            if (scale <= 1)
+                throw runtime_error("nonfinite gradients");
+            g.zero();
+            return -1;
+        }
+        steps++;
+        float rate = lr, b1 = momentum, b2 = .999f, c1 = 1 - powf(b1, steps), c2 = 1 - powf(b2, steps),
+              f = inv * min(1.f, clip / (norm + 1e-8f)), ed = emaDecay * (1 - expf(-steps / 2000.f));
+        bool adam = kind == "Adam" || kind == "AdamW", decoupled = kind == "AdamW";
+        for (auto &[k, p] : g.params) {
+            if (p.frozen)
+                continue;
+            T t = p.t;
+            float wd = p.decay ? decay : 0, *m = p.m, *v = p.v, *e = p.ema;
+            bool mu = kind == "MuSGD" && p.dims.size() == 4;
+            float *dir = mu ? muon(p, f) : nullptr;
+            run(
+                t.size(), D(int i) {
+                    if (t.g) {
+                        float grad = t.g[i] * f + (decoupled ? 0 : wd * t.x[i]);
+                        if (adam) {
+                            m[i] = b1 * m[i] + (1 - b1) * grad;
+                            v[i] = b2 * v[i] + (1 - b2) * grad * grad;
+                            t.x[i] -= rate * ((m[i] / c1) / (sqrtf(v[i] / c2) + 1e-8f) +
+                                              (decoupled ? wd * t.x[i] : 0));
+                        } else {
+                            m[i] = b1 * m[i] + grad;
+                            float u = grad + b1 * m[i];
+                            t.x[i] -= rate * (mu ? .5f * dir[i] + .5f * u : u);
+                        }
+                        t.g[i] = 0;
+                    }
+                    if (e)
+                        e[i] += (1 - ed) * (t.x[i] - e[i]);
+                });
+        }
+        return norm;
+    }
+    float *muon(Param &p, float f) {
+        auto t = p.t;
+        int z = t.size(), m = p.dims[0], n = z / m, q = min(m, n);
+        auto *v = p.v;
+        float mom = momentum;
+        auto *x = g.tmp.alloc(z), *sum = g.tmp.alloc(1, true), *a = g.tmp.alloc(q * q),
+             *b = g.tmp.alloc(q * q), *y = g.tmp.alloc(z);
+        run(
+            z, D(int i) {
+                v[i] = mom * v[i] + f * t.g[i];
+                x[i] = f * t.g[i] + mom * v[i];
+                atomicAdd(sum, x[i] * x[i]);
+            });
+        run(z, D(int i) { x[i] /= sqrtf(*sum) + 1e-7f; });
+        for (int i = 0; i < 5; i++) {
+            g.gemm(x, x, a, q, q, max(m, n), m > n, m <= n);
+            g.gemm(a, a, b, q, q, q);
+            run(
+                q * q,
+                D(int l) { b[l] = 2.0315f * b[l] - 4.775f * a[l] + (l % (q + 1) == 0 ? 3.4445f : 0); });
+            if (m > n)
+                g.gemm(x, b, y, m, n, n);
+            else
+                g.gemm(b, x, y, m, n, m);
+            swap(x, y);
+        }
+        return x;
+    }
+};

@@ -71,7 +71,7 @@ train(){
     stamp "training $id b=$b ${opt[*]}"
     rc=0
     local attempt="$out/logs/$id-attempt.log"
-    bin/yolo "$task" train "${opt[@]}" "${cfg[@]}" epochs=5 patience=0 amp=True optimizer=AdamW lr0="$lr" cos_lr=True warmup_epochs=0.1 augment=False save=True seed=0 2>&1 |
+    python3 tools/verify5-threshold.py "$task" "$base" "$run/results.csv" -- bin/yolo "$task" train "${opt[@]}" "${cfg[@]}" epochs=5 patience=0 amp=True optimizer=AdamW lr0="$lr" cos_lr=True warmup_epochs=0.1 augment=False save=True seed=0 2>&1 |
        tee "$attempt" >> "$log" || rc=$?
     if ((rc==0)) && [[ -s "$ck" && -s "$run/weights/best.safetensors" ]]; then
       touch "$ctrl/$id.done"

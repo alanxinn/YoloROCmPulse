@@ -28,11 +28,11 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 | yolo11n | 目标检测 | COCO2017 | 1 | 35.97% | 38.33% | -2.35 | 达标早停 |
 | yolo26n | 目标检测 | COCO2017 | 1 | 38.00% | 38.92% | -0.92 | 达标早停 |
 | yolov8n-seg | 实例分割 | COCO2017 | 1 | 27.80% | 28.18% | -0.38 | 本轮后停止 |
-| yolo11n-seg | 实例分割 | COCO2017 | 0 | — | — | — | 待验证 |
-| yolo26n-seg | 实例分割 | COCO2017 | 0 | — | — | — | 待验证 |
-| yolov8n-pose | 姿态估计 | COCO Keypoints | 0 | — | — | — | 待验证 |
-| yolo11n-pose | 姿态估计 | COCO Keypoints | 0 | — | — | — | 待验证 |
-| yolo26n-pose | 姿态估计 | COCO Keypoints | 0 | — | — | — | 待验证 |
+| yolo11n-seg | 实例分割 | COCO2017 | 1 | 29.22% | 29.88% | -0.66 | 达标早停 |
+| yolo26n-seg | 实例分割 | COCO2017 | 1 | 31.31% | 30.40% | +0.90 | 达标早停 |
+| yolov8n-pose | 姿态估计 | COCO Keypoints | 1 | 61.31% | 63.07% | -1.76 | 达标早停 |
+| yolo11n-pose | 姿态估计 | COCO Keypoints | 1 | 61.08% | 63.28% | -2.20 | 达标早停 |
+| yolo26n-pose | 姿态估计 | COCO Keypoints | 1 | 68.81% | 67.91% | +0.90 | 达标早停 |
 | yolov8n-obb | 旋转框检测 | DOTA v1.0 | 1 | 30.65% | 33.40% | -2.76 | 达标早停 |
 | yolo11n-obb | 旋转框检测 | DOTA v1.0 | 1 | 31.47% | 33.96% | -2.49 | 达标早停 |
 | yolo26n-obb | 旋转框检测 | DOTA v1.0 | 5 | 29.38% | 33.77% | -4.39 | 完成，未达阈值 |

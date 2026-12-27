@@ -28,11 +28,11 @@ Each run uses up to 5 epochs and stops when the metric reaches the initial weigh
 | yolo11n | Detection | COCO2017 | 1 | 35.97% | 38.33% | -2.35 | Threshold reached |
 | yolo26n | Detection | COCO2017 | 1 | 38.00% | 38.92% | -0.92 | Threshold reached |
 | yolov8n-seg | Instance segmentation | COCO2017 | 1 | 27.80% | 28.18% | -0.38 | Stopped after epoch |
-| yolo11n-seg | Instance segmentation | COCO2017 | 0 | — | — | — | Pending |
-| yolo26n-seg | Instance segmentation | COCO2017 | 0 | — | — | — | Pending |
-| yolov8n-pose | Pose | COCO Keypoints | 0 | — | — | — | Pending |
-| yolo11n-pose | Pose | COCO Keypoints | 0 | — | — | — | Pending |
-| yolo26n-pose | Pose | COCO Keypoints | 0 | — | — | — | Pending |
+| yolo11n-seg | Instance segmentation | COCO2017 | 1 | 29.22% | 29.88% | -0.66 | Threshold reached |
+| yolo26n-seg | Instance segmentation | COCO2017 | 1 | 31.31% | 30.40% | +0.90 | Threshold reached |
+| yolov8n-pose | Pose | COCO Keypoints | 1 | 61.31% | 63.07% | -1.76 | Threshold reached |
+| yolo11n-pose | Pose | COCO Keypoints | 1 | 61.08% | 63.28% | -2.20 | Threshold reached |
+| yolo26n-pose | Pose | COCO Keypoints | 1 | 68.81% | 67.91% | +0.90 | Threshold reached |
 | yolov8n-obb | Oriented boxes | DOTA v1.0 | 1 | 30.65% | 33.40% | -2.76 | Threshold reached |
 | yolo11n-obb | Oriented boxes | DOTA v1.0 | 1 | 31.47% | 33.96% | -2.49 | Threshold reached |
 | yolo26n-obb | Oriented boxes | DOTA v1.0 | 5 | 29.38% | 33.77% | -4.39 | Finished below threshold |

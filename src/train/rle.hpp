@@ -6,17 +6,17 @@ inline T Loss::flowLayer(T x, Str name, int out, int activation) {
     float *pre = g.tmp.alloc(y.size());
     g.gemm(x.x, w.x, pre, n, out, c, false, true);
     run(
-        y.size(), D(int i) {
+        y.size(), GPU_LAMBDA(int i) {
             float u = pre[i] + b.x[i % out];
             pre[i] = u;
             y.x[i] = activation == 1 ? u * sig(u) : activation == 2 ? tanhf(u) : u;
         });
     g.record([=, this] {
         run(
-            y.size(), D(int i) {
+            y.size(), GPU_LAMBDA(int i) {
                 float u = pre[i], r = sig(u);
                 y.g[i] *= activation == 1 ? r * (1 + u * (1 - r)) : activation == 2 ? 1 - sq(y.x[i]) : 1;
-                atomicAdd(b.g + i % out, y.g[i]);
+                gpu::addAtomic(b.g + i % out, y.g[i]);
             });
         g.gemm(y.g, w.x, x.g, n, c, out, false, false, 1);
         g.gemm(y.g, x.x, w.g, out, c, n, true, false, 1);
@@ -31,7 +31,7 @@ inline void Loss::rle(Grid grid, Object *gt, float *match, float *ids, float *sc
           *ld = g.tmp.alloc(N, true);
     float mul = scale;
     run(
-        N, D(int i) {
+        N, GPU_LAMBDA(int i) {
             int l = i / nk, m = l / K, j = ids[l], b = gt[m].b, k = i % nk;
             auto &o = gt[m];
             error.x[2 * i] = error.x[2 * i + 1] = 0;
@@ -43,7 +43,7 @@ inline void Loss::rle(Grid grid, Object *gt, float *match, float *ids, float *sc
                                    : (k == 7 || k == 8 || k == 13 || k == 14) ? 1.2f
                                                                               : 1.f)
                                 : 1.f;
-            atomicAdd(count, 1.f);
+            gpu::addAtomic(count, 1.f);
             for (int r = 0; r < 2; r++) {
                 int ch = 4 + grid.C;
                 float u = t.x[t.at(b, ch + k * dim + r, j)],
@@ -55,7 +55,7 @@ inline void Loss::rle(Grid grid, Object *gt, float *match, float *ids, float *sc
         });
     g.record([=] {
         run(
-            N, D(int i) {
+            N, GPU_LAMBDA(int i) {
                 if (!valid[i])
                     return;
                 int l = i / nk, m = l / K, j = ids[l], b = gt[m].b, k = i % nk;
@@ -73,10 +73,10 @@ inline void Loss::rle(Grid grid, Object *gt, float *match, float *ids, float *sc
     for (int i = 5; i >= 0; i--) {
         int active = i % 2;
         T a = g.tensor(N, 2, 1, 1), prev = z;
-        run(2 * N, D(int j) { a.x[j] = (j % 2 == active) ? 0 : prev.x[j]; });
+        run(2 * N, GPU_LAMBDA(int j) { a.x[j] = (j % 2 == active) ? 0 : prev.x[j]; });
         g.record([=] {
             run(
-                2 * N, D(int j) {
+                2 * N, GPU_LAMBDA(int j) {
                     if (j % 2 != active)
                         prev.g[j] += a.g[j];
                 });
@@ -89,7 +89,7 @@ inline void Loss::rle(Grid grid, Object *gt, float *match, float *ids, float *sc
         T s = net("s"), t = net("t");
         z = g.tensor(N, 2, 1, 1);
         run(
-            N, D(int j) {
+            N, GPU_LAMBDA(int j) {
                 int u = 2 * j + active;
                 z.x[u] = (prev.x[u] - t.x[u]) * expf(-s.x[u]);
                 z.x[u ^ 1] = prev.x[u ^ 1];
@@ -97,7 +97,7 @@ inline void Loss::rle(Grid grid, Object *gt, float *match, float *ids, float *sc
             });
         g.record([=] {
             run(
-                N, D(int j) {
+                N, GPU_LAMBDA(int j) {
                     if (!valid[j])
                         return;
                     int u = 2 * j + active;
@@ -110,7 +110,7 @@ inline void Loss::rle(Grid grid, Object *gt, float *match, float *ids, float *sc
         });
     }
     run(
-        N, D(int j) {
+        N, GPU_LAMBDA(int j) {
             if (!valid[j])
                 return;
             float gain = valid[j] * factor / fmaxf(*count, 1), v = 2 * (ld[j] + 1.837877f);
@@ -119,6 +119,6 @@ inline void Loss::rle(Grid grid, Object *gt, float *match, float *ids, float *sc
                 if (z.g)
                     z.g[u] = 2 * gain * mul * z.x[u];
             }
-            atomicAdd(loss, gain * v);
+            gpu::addAtomic(loss, gain * v);
         });
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "geometry.hpp"
+#include "model/model.hpp"
 struct Report {
     float value = 0;
     int positives = 0;
@@ -41,7 +42,7 @@ struct Loss {
             Object *gt = nullptr;
             if (M) {
                 gt = (Object *)g.tmp.alloc(size_t(M) * sizeof(Object) / 4);
-                GPU(hipMemcpy(gt, batch.gt.data(), M * sizeof(Object), hipMemcpyHostToDevice));
+                gpu::uploadBytes(gt, batch.gt.data(), M * sizeof(Object));
             }
             float *masks = upload(batch.masks);
             branch(p.many, p, batch, gt, masks, loss, false, p.one.empty() ? 1 : ratio);
@@ -50,7 +51,7 @@ struct Loss {
             if (p.aux.x) {
                 T x = p.aux;
                 float gain = scale;
-                reduceRows(1, x.size(), loss, D(int, int i) {
+                reduceRows(1, x.size(), loss, GPU_LAMBDA(int, int i) {
                         int b = i / x.hw() / x.c, c = i / x.hw() % x.c, j = i % x.hw(),
                             pos = (j / x.w * 2) * (S / 4) + j % x.w * 2;
                         float t = 0;
@@ -65,7 +66,7 @@ struct Loss {
             }
         }
         auto v = readgpu(loss, 2);
-        require(isfinite(v[0]), "loss is not finite");
+        require(std::isfinite(v[0]), "loss is not finite");
         return {v[0], int(v[1])};
     }
 };

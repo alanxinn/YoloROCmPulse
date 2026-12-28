@@ -1,0 +1,6 @@
+# Process-local paths for the configured build and its installed executables.
+$env:HIP_PATH = '@ROCM_ROOT@'
+$env:ROCM_PATH = $env:HIP_PATH
+$env:ROCBLAS_TENSILE_LIBPATH = "$env:HIP_PATH/bin/rocblas/library"
+$env:HIPBLASLT_TENSILE_LIBPATH = "$env:HIP_PATH/bin/hipblaslt/library"
+$env:PATH = "$env:HIP_PATH/bin;$env:HIP_PATH/lib/llvm/bin;@YOLO_CPP_ROOT@/bin;$env:PATH"

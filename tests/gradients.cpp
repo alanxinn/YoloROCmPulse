@@ -1,9 +1,11 @@
-#include "../src/model.hpp"
+#include "model/model.hpp"
+#include "platform/Platform.hpp"
+
 // Compare the input directional derivative with a symmetric difference.
 int main() {
     try {
         Device dev(0);
-        Architecture arch(fs::canonical("/proc/self/exe").parent_path().parent_path(), "yolo11n.yaml");
+        Architecture arch(platform::projectRoot(), "yolo11n.yaml");
         auto check = [&](Str name, auto op) {
             Graph g(dev, 7);
             Network net(g, arch, 80);
@@ -39,7 +41,7 @@ int main() {
             };
             objective(0);
             double e = .00025, numeric = (objective(e) - objective(-e)) / (2 * e);
-            double rel = abs(numeric - analytic) / max({1., abs(numeric), abs(analytic)});
+            double rel = std::abs(numeric - analytic) / max({1., std::abs(numeric), std::abs(analytic)});
             cout << name << " analytic=" << analytic << " finite_difference=" << numeric << " error=" << rel
                  << endl;
             require(rel < .015, "failed " + name);

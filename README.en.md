@@ -41,13 +41,59 @@ Each run uses up to 5 epochs and stops when the metric reaches the initial weigh
 
 ## Build
 
-Requires ROCm SDK, hipcc, rocBLAS, MIOpen, CMake, Ninja, yaml-cpp, libzip and OpenCV.
+Both platforms require C++20, CMake 3.20+, Ninja, HIP, rocBLAS, MIOpen, OpenCV (core, imgproc, imgcodecs, geometry), yaml-cpp, libzip and libcurl. The trainer uses libcurl for official weight downloads. Override the default `gfx1100` target with `-DGPU_ARCH=...`.
+
+### Dependency versions
+
+Windows and Linux share [dependencies.lock.json](dependencies.lock.json), based on the Windows development packages. CMake checks the SDK and seven components using installed headers or package metadata and stops on missing or mismatched versions. Update the lock and both environments together. Use a fresh build directory after changing prefixes.
+
+To check versions without compiling, substitute your SDK and library prefixes below.
+
+```sh
+cmake "-DROCM_ROOT=/path/to/rocm" "-DYOLO_CPP_ROOT=/path/to/cpp" -P cmake/DependencyVersions.cmake
+```
+
+### Linux
+
+Install the locked ROCm SDK with hipcc, rocBLAS and MIOpen. Discovery checks `/opt/rocm-<version>`, then `rocm-sdk path --root` and `/opt/rocm`. Override with `-DROCM_ROOT=...`. The C++ libraries share one prefix selected from `../YoloROCmPulse-deps/linux-x64/cpp`, the active Conda environment or `/usr`. Override with `-DYOLO_CPP_ROOT=...`.
+
+To create a new Conda environment, export its package versions from the shared lock. For Windows, use the same spec with the environment prefix `../YoloROCmPulse-deps/windows-x64/cpp`. Windows libraries are in the environment's `Library` subdirectory.
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER="$(command -v hipcc)" -DGPU_ARCH=gfx1100 -DCMAKE_INSTALL_PREFIX="$PWD"
-cmake --build build --target yolo
-cmake --install build
+cmake "-DYOLO_CONDA_SPEC=build-linux/conda-spec.txt" -P cmake/DependencyVersions.cmake
+conda create --override-channels -c conda-forge -p ../YoloROCmPulse-deps/linux-x64/cpp --file build-linux/conda-spec.txt
 ```
+
+```bash
+cmake --preset linux
+cmake --build --preset linux
+ctest --preset linux
+cmake --install build-linux
+./bin/yolo checks
+```
+
+### Windows x64
+
+Use an x64 VS 2022 Developer PowerShell with Desktop development with C++, the Windows SDK and Ninja. Use AMD Clang with a matching ROCm distribution that includes MIOpen. The regular HIP SDK alone may lack MIOpen.
+
+By default the build looks for `rocm-sdk` and `cpp/Library` under `../YoloROCmPulse-deps/windows-x64`. Set `-DYOLO_WINDOWS_DEPS=...` or override the two prefixes separately with `-DROCM_ROOT=...` and `-DYOLO_CPP_ROOT=...`. Use a fresh build directory or clear the CMake cache when switching SDKs.
+
+```powershell
+cmake --preset windows
+. .\build-windows\WindowsEnvironment.ps1
+cmake --build --preset windows
+ctest --preset windows
+cmake --install build-windows
+.\bin\yolo.exe checks
+```
+
+Load the generated `WindowsEnvironment.ps1` in each new terminal to set process-local DLL and GPU library paths. Both presets install to the project's `bin` directory. CTest covers the platform and path helpers. Build and run the separate `gradients` target for GPU checks.
+
+### Module boundaries
+
+- `src/platform/Platform.hpp` declares the OS interface. CMake selects one implementation and its toolchain settings from `cmake/Linux.cmake` or `cmake/Windows.cmake`.
+- `src/common` handles arguments and UTF-8 paths. `src/io` handles files, weights and downloads. Both systems share `src/data`, `src/model` and `src/train`.
+- `src/core` contains tensors and the computation graph. `cmake/backends` selects the GPU implementation. The current backend is ROCm in `src/core/backends/rocm`.
 
 ## Scope and sources
 

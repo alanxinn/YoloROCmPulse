@@ -1,10 +1,12 @@
 #pragma once
-#include "model.hpp"
+#include "model/registry.hpp"
+#include <cctype>
+
 struct Args {
     map<Str, Str> v;
     Str task, mode;
     bool help = false;
-    Args(int argc, char **argv) {
+    explicit Args(const vector<Str> &argv) {
         set<Str> keys = {
             "model",    "data",     "epochs",      "batch",        "imgsz",      "device",        "project",
             "name",     "exist_ok", "resume",      "optimizer",    "lr0",        "lrf",           "cos_lr",
@@ -14,7 +16,7 @@ struct Args {
             "cls",      "dfl",      "pose",        "kobj",         "workers",    "augment",       "task",
             "mode",     "fraction", "freeze",      "nbs",          "dgrad",      "dlog",          "dlam",
             "angle",    "rle"};
-        for (int i = 1; i < argc; i++) {
+        for (size_t i = 1; i < argv.size(); i++) {
             Str s = argv[i];
             auto pos = s.find('=');
             if (s == "help" || s == "--help" || s == "-h") {
@@ -22,7 +24,7 @@ struct Args {
                 return;
             }
             if (s.starts_with("cfg=")) {
-                auto cfg = YAML::LoadFile(s.substr(4));
+                auto cfg = io::loadYaml(paths::fromUtf8(s.substr(4)));
                 for (auto kv : cfg)
                     if (!kv.second.IsNull())
                         v[kv.first.as<Str>()] = kv.second.as<Str>();
@@ -39,7 +41,7 @@ struct Args {
             require(keys.contains(k), "unsupported argument " + k);
         task = get("task", task);
         mode = get("mode", mode);
-        help = argc == 1;
+        help = argv.size() == 1;
     }
     Str get(Str k, Str fallback = "") const {
         auto it = v.find(k);
@@ -60,7 +62,7 @@ struct Args {
         auto x = get(k);
         size_t n;
         float a = stof(x, &n);
-        require(n == x.size() && isfinite(a), "invalid " + k);
+        require(n == x.size() && std::isfinite(a), "invalid " + k);
         return a;
     }
     bool flag(Str k, bool fallback = false) const {
@@ -68,7 +70,7 @@ struct Args {
             return fallback;
         auto x = get(k);
         for (auto &c : x)
-            c = tolower(c);
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (x == "true" || x == "1")
             return true;
         if (x == "false" || x == "0")

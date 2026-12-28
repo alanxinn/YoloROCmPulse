@@ -41,13 +41,59 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 
 ## 构建
 
-需要 ROCm SDK、hipcc、rocBLAS、MIOpen、CMake、Ninja、yaml-cpp、libzip 和 OpenCV。
+两端共用 C++20、CMake 3.20+、Ninja、HIP、rocBLAS、MIOpen、OpenCV（core、imgproc、imgcodecs、geometry）、yaml-cpp、libzip 和 libcurl。程序通过 libcurl 下载官方权重。默认 GPU 架构为 `gfx1100`，可在配置时用 `-DGPU_ARCH=...` 覆盖。
+
+### 依赖版本
+
+Windows 和 Linux 共用 [dependencies.lock.json](dependencies.lock.json)，以 Windows 开发包版本为准。CMake 核对 ROCm SDK 和七个组件的头文件或版本元数据，缺失或不匹配时停止配置。升级时只在锁文件中调整版本，然后同步两端的开发包。切换 SDK 或依赖目录后请使用干净的构建目录。
+
+可以单独检查版本，无需编译。将下面的路径替换为实际的 SDK 和 C++ 库前缀。
+
+```sh
+cmake "-DROCM_ROOT=/path/to/rocm" "-DYOLO_CPP_ROOT=/path/to/cpp" -P cmake/DependencyVersions.cmake
+```
+
+### Linux
+
+安装锁文件指定的 ROCm SDK（含 hipcc、rocBLAS 和 MIOpen）。优先使用 `/opt/rocm-<版本>`，其次查找 `rocm-sdk path --root` 和 `/opt/rocm`。可用 `-DROCM_ROOT=...` 覆盖。通用 C++ 库依次从 `../YoloROCmPulse-deps/linux-x64/cpp`、当前 Conda 环境或 `/usr` 选用一个前缀。可用 `-DYOLO_CPP_ROOT=...` 指定。
+
+如需新建 Conda 环境，可从锁文件生成两端共用的版本清单。Windows 使用相同命令生成清单，环境前缀改为 `../YoloROCmPulse-deps/windows-x64/cpp`，C++ 库在该环境的 `Library` 目录。
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER="$(command -v hipcc)" -DGPU_ARCH=gfx1100 -DCMAKE_INSTALL_PREFIX="$PWD"
-cmake --build build --target yolo
-cmake --install build
+cmake "-DYOLO_CONDA_SPEC=build-linux/conda-spec.txt" -P cmake/DependencyVersions.cmake
+conda create --override-channels -c conda-forge -p ../YoloROCmPulse-deps/linux-x64/cpp --file build-linux/conda-spec.txt
 ```
+
+```bash
+cmake --preset linux
+cmake --build --preset linux
+ctest --preset linux
+cmake --install build-linux
+./bin/yolo checks
+```
+
+### Windows x64
+
+使用 VS 2022 的 x64 开发者 PowerShell、C++ 桌面开发工具、Windows SDK 和 Ninja。需要带有 MIOpen 的 AMD Clang 工具链及匹配的 ROCm 运行库。仅安装常规 HIP SDK 可能缺少 MIOpen。
+
+默认从项目同级的 `YoloROCmPulse-deps/windows-x64` 读取 `rocm-sdk` 和 `cpp/Library`。其他位置可用 `-DYOLO_WINDOWS_DEPS=...` 配置，或分别指定 `-DROCM_ROOT=...` 和 `-DYOLO_CPP_ROOT=...`。更换 SDK 时使用新的构建目录或清除原 CMake 缓存。
+
+```powershell
+cmake --preset windows
+. .\build-windows\WindowsEnvironment.ps1
+cmake --build --preset windows
+ctest --preset windows
+cmake --install build-windows
+.\bin\yolo.exe checks
+```
+
+新终端运行前重新加载生成的 `WindowsEnvironment.ps1`，它只为当前进程设置 DLL 和 GPU 库搜索路径。两套预设都将程序安装到项目的 `bin` 目录。CTest 检查平台接口和路径映射，GPU 梯度测试需单独构建并运行 `gradients` 目标。
+
+### 模块边界
+
+- `src/platform/Platform.hpp` 定义系统接口。CMake 只编译当前系统的实现，系统专用的工具链和依赖规则位于 `cmake/Linux.cmake` 与 `cmake/Windows.cmake`。
+- `src/common` 负责参数和 UTF-8 路径，`src/io` 负责文件、权重与下载，`src/data`、`src/model`、`src/train` 共用同一套训练逻辑。
+- `src/core` 包含张量和计算图。GPU 后端由 `cmake/backends` 选择，当前仅实现 ROCm，位于 `src/core/backends/rocm`。
 
 ## 范围与来源
 

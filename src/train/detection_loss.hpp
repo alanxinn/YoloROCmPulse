@@ -7,7 +7,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
     int A = xs[0].hw() + xs[1].hw() + xs[2].hw(), N = B * A, K = one ? 1 : 10, nk = data.nk, dim = data.dim;
     Grid grid{{xs[0], xs[1], xs[2]}, A, S, R, C, rot};
     Box *boxes = (Box *)g.tmp.alloc(size_t(N) * 5);
-    run(N, D(int i) { boxes[i] = grid.decode(i / A, i % A); });
+    run(N, GPU_LAMBDA(int i) { boxes[i] = grid.decode(i / A, i % A); });
     bool maskRank = seg && R == 1;
     int candidates = maskRank ? (one ? 21 : 30) : K;
     auto cand = g.tmp.alloc(max(1, M * candidates), true),
@@ -15,7 +15,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
     float *ids = g.tmp.alloc(max(1, M * K), true), *scores = g.tmp.alloc(max(1, M * K), true);
     // Task-aligned positive selection. Decode once and rank across all pyramid levels.
     run(
-        M, D(int m) {
+        M, GPU_LAMBDA(int m) {
             const Object &o = gt[m];
             float top[30] = {}, ov[30] = {};
             int ind[30] = {};
@@ -85,7 +85,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
         int H = proto.hw();
         float *mi = g.tmp.alloc(2 * M * candidates, true);
         run(
-            M * candidates * H, D(int i) {
+            M * candidates * H, GPU_LAMBDA(int i) {
                 int l = i / H, p = i % H, m = l / candidates, j = cand[l];
                 if (overlaps[l] <= 0)
                     return;
@@ -98,11 +98,11 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 for (int k = 0; k < 32; k++)
                     logit += t.x[t.at(b, 4 * R + C + k, j)] * proto.x[proto.at(b, k, p)];
                 float truth = masks[m * H + p], v = sig(logit);
-                atomicAdd(mi + 2 * l, v * truth);
-                atomicAdd(mi + 2 * l + 1, v + truth - v * truth);
+                gpu::addAtomic(mi + 2 * l, v * truth);
+                gpu::addAtomic(mi + 2 * l + 1, v + truth - v * truth);
             });
         run(
-            M, D(int m) {
+            M, GPU_LAMBDA(int m) {
                 float top[10] = {}, ov[10] = {};
                 int ind[10] = {};
                 for (int k = 0; k < candidates; k++) {
@@ -138,7 +138,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
     }
     float *match = g.tmp.alloc(N), *weight = g.tmp.alloc(N), *sum = g.tmp.alloc(2, true);
     run(
-        N, D(int i) {
+        N, GPU_LAMBDA(int i) {
             int b = i / A, j = i % A, ix = -1;
             float hi = 0, val = 0;
             for (int m = 0; m < M; m++)
@@ -158,15 +158,15 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
             match[i] = ix;
             weight[i] = val;
             if (ix >= 0) {
-                atomicAdd(sum, val);
-                atomicAdd(sum + 1, 1.f);
-                atomicAdd(loss + 1, 1.f);
+                gpu::addAtomic(sum, val);
+                gpu::addAtomic(sum + 1, 1.f);
+                gpu::addAtomic(loss + 1, 1.f);
             }
         });
     float ag = angleGain;
     float cls = clsGain * factor, bg = boxGain * factor, dfl = dflGain * factor, pg = poseGain * factor,
           kg = kobj * factor, mul = scale;
-    reduceRows(1, N * C, loss, D(int, int l) {
+    reduceRows(1, N * C, loss, GPU_LAMBDA(int, int l) {
             int i = l / C, c = l % C, j = i % A, b = i / A, m = match[i];
             auto t = grid.loc(j);
             int k = t.at(b, R * 4 + c, j);
@@ -178,7 +178,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
             return f * bce(t.x[k], truth);
         });
     run(
-        N, D(int i) {
+        N, GPU_LAMBDA(int i) {
             int m = match[i];
             if (m < 0)
                 return;
@@ -228,7 +228,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 if (t.g)
                     t.g[off] += mul * f * der * da;
             }
-            atomicAdd(loss, val * f);
+            gpu::addAtomic(loss, val * f);
             if (pose) {
                 int count = 0;
                 for (int k = 0; k < nk; k++)
@@ -240,7 +240,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                     if (dim == 3) {
                         int idx = off + 2 * t.hw();
                         float gain = kg * norm / nk;
-                        atomicAdd(loss, gain * bce(t.x[idx], vis));
+                        gpu::addAtomic(loss, gain * bce(t.x[idx], vis));
                         if (t.g)
                             t.g[idx] += gain * mul * (sig(t.x[idx]) - vis);
                     }
@@ -254,7 +254,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                           ey =
                               ay + (t.x[off + t.hw()] * fac - (R == 1 ? 0 : .5f)) * stride - o.pts[k * 3 + 1];
                     float oks = expf(-(ex * ex + ey * ey) * inv), gain = pg * norm / count;
-                    atomicAdd(loss, gain * (1 - oks));
+                    gpu::addAtomic(loss, gain * (1 - oks));
                     if (t.g) {
                         t.g[off] += gain * mul * 2 * oks * inv * ex * fac * stride;
                         t.g[off + t.hw()] += gain * mul * 2 * oks * inv * ey * fac * stride;
@@ -267,7 +267,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
         int H = proto.hw();
         float gain = bg;
         run(
-            M * K * H, D(int idx) {
+            M * K * H, GPU_LAMBDA(int idx) {
                 int l = idx / H, p = idx % H, m = l / K, j = ids[l], b = gt[m].b;
                 auto &o = gt[m];
                 if (scores[l] <= 0 || match[b * A + j] != m)
@@ -280,14 +280,14 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 for (int k = 0; k < 32; k++)
                     v += t.x[t.at(b, 4 * R + C + k, j)] * proto.x[proto.at(b, k, p)];
                 float truth = masks[m * H + p], f = gain * 16 / (fmaxf(o.w * o.h, 16) * fmaxf(sum[1], 1));
-                atomicAdd(loss, f * bce(v, truth));
+                gpu::addAtomic(loss, f * bce(v, truth));
                 if (t.g) {
                     float d = f * mul * (sig(v) - truth);
                     for (int k = 0; k < 32; k++) {
                         int a = t.at(b, 4 * R + C + k, j), z = proto.at(b, k, p);
-                        atomicAdd(t.g + a, d * proto.x[z]);
+                        gpu::addAtomic(t.g + a, d * proto.x[z]);
                         if (!one)
-                            atomicAdd(proto.g + z, d * t.x[a]);
+                            gpu::addAtomic(proto.g + z, d * t.x[a]);
                     }
                 }
             });

@@ -4,7 +4,7 @@ inline void Loss::dense(T x, float *labels, int S, float *loss, float factor) {
     int n = x.n * x.hw(), C = x.c;
     float gain = factor / n, grad = scale * gain;
     run(
-        n, D(int i) {
+        n, GPU_LAMBDA(int i) {
             int b = i / x.hw(), p = i % x.hw(),
                 j = C == x.c && x.hw() == 1
                         ? b
@@ -17,7 +17,7 @@ inline void Loss::dense(T x, float *labels, int S, float *loss, float factor) {
                 mx = fmaxf(mx, x.x[x.at(b, c, p)]);
             for (int c = 0; c < C; c++)
                 sum += expf(x.x[x.at(b, c, p)] - mx);
-            atomicAdd(loss, gain * (logf(sum) + mx - x.x[x.at(b, truth, p)]));
+            gpu::addAtomic(loss, gain * (logf(sum) + mx - x.x[x.at(b, truth, p)]));
             if (x.g)
                 for (int c = 0; c < C; c++) {
                     int k = x.at(b, c, p);
@@ -31,16 +31,16 @@ inline void Loss::semantic(T t, float *target, int S, float *loss, float factor,
     int N = x.n * x.hw();
     float *stats = g.tmp.alloc(C * 2 + 1, true), *probs = g.tmp.alloc(x.size(), true),
           *cost = g.tmp.alloc(N, true);
-    bool city = C == 19 && data.root.filename().string().starts_with("cityscapes");
+    bool city = C == 19 && paths::utf8(data.root.filename()).starts_with("cityscapes");
     float mul = scale;
-    auto clsWeight = D(int c) {
+    auto clsWeight = GPU_LAMBDA(int c) {
         float weights[19] = {.8373f,  .918f,   .866f,   1.0345f, 1.0166f, .9969f,  .9754f,
                              1.0489f, .8786f,  1.0023f, .9539f,  .9843f,  1.1116f, .9037f,
                              1.0865f, 1.0955f, 1.0865f, 1.1529f, 1.0507f};
         return city ? weights[c] : 1.f;
     };
     run(
-        N, D(int i) {
+        N, GPU_LAMBDA(int i) {
             int c = target[i], b = i / x.hw(), p = i % x.hw();
             if (c < 0 || c >= max(C, 2))
                 return;
@@ -52,7 +52,7 @@ inline void Loss::semantic(T t, float *target, int S, float *loss, float factor,
                     sum += expf(x.x[x.at(b, k, p)] - mx);
             }
             float wt = clsWeight(c);
-            atomicAdd(stats + 2 * C, wt);
+            gpu::addAtomic(stats + 2 * C, wt);
             cost[i] = C == 1 ? bce(x.x[i], c) : wt * (logf(sum) + mx - x.x[x.at(b, c, p)]);
             for (int k = 0; k < C; k++) {
                 int j = x.at(b, k, p);
@@ -60,20 +60,20 @@ inline void Loss::semantic(T t, float *target, int S, float *loss, float factor,
                 probs[j] = v;
                 if (dice) {
                     if (truth)
-                        atomicAdd(stats + k, v);
-                    atomicAdd(stats + C + k, v + truth);
+                        gpu::addAtomic(stats + k, v);
+                    gpu::addAtomic(stats + C + k, v + truth);
                 }
             }
         });
     if (dice)
-        run(C, D(int c) { atomicAdd(loss, factor * (1 - (2 * stats[c] + 1) / (stats[C + c] + 1)) / C); });
+        run(C, GPU_LAMBDA(int c) { gpu::addAtomic(loss, factor * (1 - (2 * stats[c] + 1) / (stats[C + c] + 1)) / C); });
     run(
-        N, D(int i) {
+        N, GPU_LAMBDA(int i) {
             int c = target[i], b = i / x.hw(), p = i % x.hw();
             if (c < 0 || c >= max(C, 2))
                 return;
             float norm = fmaxf(1, stats[2 * C]);
-            atomicAdd(loss, factor * cost[i] / norm);
+            gpu::addAtomic(loss, factor * cost[i] / norm);
             if (!x.g)
                 return;
             float dot = 0;
@@ -94,10 +94,10 @@ inline void Loss::semantic(T t, float *target, int S, float *loss, float factor,
 inline void Loss::depthLoss(T x, float *labels, int S, float *loss) {
     float mul = scale, logWeight = dlog, gradWeight = dgrad, lambda = dlam;
     T metres = g.tensor(x.n, 1, x.h, x.w);
-    run(x.size(), D(int i) { metres.x[i] = expf(fminf(5, fmaxf(-4, x.x[i]))); });
+    run(x.size(), GPU_LAMBDA(int i) { metres.x[i] = expf(fminf(5, fmaxf(-4, x.x[i]))); });
     g.record([=] {
         run(
-            x.size(), D(int i) {
+            x.size(), GPU_LAMBDA(int i) {
                 if (x.x[i] >= -4 && x.x[i] <= 5)
                     x.g[i] += metres.g[i] * metres.x[i];
             });
@@ -105,32 +105,32 @@ inline void Loss::depthLoss(T x, float *labels, int S, float *loss) {
     T full = g.up(metres, S / x.w, true);
     int n = full.size();
     float *stats = g.tmp.alloc(3, true), *err = g.tmp.alloc(n, true), *der = g.tmp.alloc(n, true);
-    reduceRows(2, n, stats, D(int row, int i) {
+    reduceRows(2, n, stats, GPU_LAMBDA(int row, int i) {
         if (labels[i] <= .001f) return 0.f;
         if (row == 1) return 1.f;
         err[i] = logf(full.x[i]) - logf(labels[i]);
         return err[i];
     });
-    reduceRows(1, n, stats + 2, D(int, int i) {
+    reduceRows(1, n, stats + 2, GPU_LAMBDA(int, int i) {
         return labels[i] > .001f && stats[1] >= 10 ? sq(err[i] - stats[0] / stats[1]) : 0.f;
     });
     run(
-        n, D(int i) {
+        n, GPU_LAMBDA(int i) {
             if (stats[1] < 10)
                 return;
             float mean = stats[0] / stats[1],
                   L = sqrtf(stats[2] / stats[1] + (1 - lambda) * mean * mean + 1e-6f);
             if (i == 0)
-                atomicAdd(loss, logWeight * L);
+                gpu::addAtomic(loss, logWeight * L);
             if (labels[i] > .001f)
                 der[i] = logWeight * (err[i] - lambda * mean) / (stats[1] * L);
         });
     for (int step = 1; step <= 8; step *= 2) {
         int h = S / step, N = x.n * h * h;
         float *val = g.tmp.alloc(N), *cnt = g.tmp.alloc(N), *dv = g.tmp.alloc(N, true);
-        auto index = D(int i, int k) { return (i / h * step + k / step) * S + (i % h) * step + k % step; };
+        auto index = GPU_LAMBDA(int i, int k) { return (i / h * step + k / step) * S + (i % h) * step + k % step; };
         run(
-            N, D(int i) {
+            N, GPU_LAMBDA(int i) {
                 float v = 0, c = 0;
                 for (int k = 0; k < step * step; k++) {
                     int j = index(i, k);
@@ -142,7 +142,7 @@ inline void Loss::depthLoss(T x, float *labels, int S, float *loss) {
                 val[i] = v / fmaxf(1, c);
                 cnt[i] = c;
             });
-        reduceRows(1, N, loss, D(int, int i) {
+        reduceRows(1, N, loss, GPU_LAMBDA(int, int i) {
                 if (cnt[i] == 0 || stats[1] < 10) return 0.f;
                 float total = 0;
                 float f = gradWeight / (x.n * h * (h - 1));
@@ -154,14 +154,14 @@ inline void Loss::depthLoss(T x, float *labels, int S, float *loss) {
                         continue;
                     float d = val[i] - val[j], v = f * ((d > 0) - (d < 0));
                     total += f * fabsf(d);
-                    atomicAdd(dv + i, v);
-                    atomicAdd(dv + j, -v);
+                    gpu::addAtomic(dv + i, v);
+                    gpu::addAtomic(dv + j, -v);
                 }
                 return total;
             });
         if (full.g)
             run(
-                N, D(int i) {
+                N, GPU_LAMBDA(int i) {
                     if (cnt[i] > 0)
                         for (int k = 0; k < step * step; k++) {
                             int j = index(i, k);
@@ -171,5 +171,5 @@ inline void Loss::depthLoss(T x, float *labels, int S, float *loss) {
                 });
     }
     if (full.g)
-        run(n, D(int i) { full.g[i] += mul * der[i] / full.x[i]; });
+        run(n, GPU_LAMBDA(int i) { full.g[i] += mul * der[i] / full.x[i]; });
 }

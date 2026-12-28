@@ -1,5 +1,12 @@
 #pragma once
 #include "registry.hpp"
+#include "core/graph.hpp"
+
+struct Predictions {
+    vector<T> many, one;
+    T proto, dense, aux;
+};
+
 struct Network {
     Graph &g;
     Architecture &arch;

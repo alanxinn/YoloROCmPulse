@@ -1,7 +1,9 @@
-#include "engine.hpp"
+#include "platform/Platform.hpp"
+#include "train/engine.hpp"
+
 int main(int argc, char **argv) {
     try {
-        Args a(argc, argv);
+        Args a(platform::arguments(argc, argv));
         if (a.help) {
             cout << "yolo [detect|segment|pose|obb|classify|semantic|depth] train|val model=... data=... "
                     "device=0\n"
@@ -16,8 +18,7 @@ int main(int argc, char **argv) {
         if (a.mode == "checks")
             return 0;
         cv::setNumThreads(max(1, a.integer("workers", 4)));
-        auto base = fs::canonical("/proc/self/exe").parent_path().parent_path();
-        Trainer{a, base}.execute(dev);
+        Trainer{a, platform::projectRoot()}.execute(dev);
         syncGPU();
         return 0;
     } catch (const exception &e) {

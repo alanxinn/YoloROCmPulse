@@ -1,5 +1,5 @@
 #pragma once
-#include "core.hpp"
+#include "core/graph.hpp"
 struct Optimizer {
     Graph &g;
     Str kind;
@@ -34,25 +34,24 @@ struct Optimizer {
             if (p.t.g && !p.frozen) {
                 auto t = p.t;
                 int groups = (t.size() + 255) / 256;
-                auto reduce = D(int i) {
-                    __shared__ float a[256];
-                    int j = threadIdx.x;
+                auto reduce = GPU_LAMBDA(int i) {
+                    GPU_SHARED float a[256];
+                    int j = gpu::lane();
                     float v = i < t.size() ? t.g[i] * inv : 0;
                     a[j] = v * v;
-                    __syncthreads();
+                    gpu::barrier();
                     for (int l = 128; l; l >>= 1) {
                         if (j < l)
                             a[j] += a[j + l];
-                        __syncthreads();
+                        gpu::barrier();
                     }
                     if (j == 0)
-                        atomicAdd(stats, a[0]);
+                        gpu::addAtomic(stats, a[0]);
                 };
-                kernel<<<groups, 256>>>(groups * 256, reduce);
-                GPU(hipGetLastError());
+                gpu::runBlocks(groups, reduce);
             }
         float norm = sqrtf(readgpu(stats, 1)[0]);
-        if (!isfinite(norm)) {
+        if (!std::isfinite(norm)) {
             if (scale <= 1)
                 throw runtime_error("nonfinite gradients");
             g.zero();
@@ -70,7 +69,7 @@ struct Optimizer {
             bool mu = kind == "MuSGD" && p.dims.size() == 4;
             float *dir = mu ? muon(p, f) : nullptr;
             run(
-                t.size(), D(int i) {
+                t.size(), GPU_LAMBDA(int i) {
                     if (t.g) {
                         float grad = t.g[i] * f + (decoupled ? 0 : wd * t.x[i]);
                         if (adam) {
@@ -99,18 +98,18 @@ struct Optimizer {
         auto *x = g.tmp.alloc(z), *sum = g.tmp.alloc(1, true), *a = g.tmp.alloc(q * q),
              *b = g.tmp.alloc(q * q), *y = g.tmp.alloc(z);
         run(
-            z, D(int i) {
+            z, GPU_LAMBDA(int i) {
                 v[i] = mom * v[i] + f * t.g[i];
                 x[i] = f * t.g[i] + mom * v[i];
-                atomicAdd(sum, x[i] * x[i]);
+                gpu::addAtomic(sum, x[i] * x[i]);
             });
-        run(z, D(int i) { x[i] /= sqrtf(*sum) + 1e-7f; });
+        run(z, GPU_LAMBDA(int i) { x[i] /= sqrtf(*sum) + 1e-7f; });
         for (int i = 0; i < 5; i++) {
             g.gemm(x, x, a, q, q, max(m, n), m > n, m <= n);
             g.gemm(a, a, b, q, q, q);
             run(
                 q * q,
-                D(int l) { b[l] = 2.0315f * b[l] - 4.775f * a[l] + (l % (q + 1) == 0 ? 3.4445f : 0); });
+                GPU_LAMBDA(int l) { b[l] = 2.0315f * b[l] - 4.775f * a[l] + (l % (q + 1) == 0 ? 3.4445f : 0); });
             if (m > n)
                 g.gemm(x, b, y, m, n, n);
             else

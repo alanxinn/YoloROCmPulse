@@ -1,5 +1,7 @@
 #pragma once
-#include "core.hpp"
+#include "common/types.hpp"
+#include "io/yaml.hpp"
+
 struct Spec {
     Str suffix, data;
 };
@@ -21,7 +23,8 @@ struct Architecture {
     Family info;
     YAML::Node cfg;
     Architecture(fs::path root, Str model) {
-        id = fs::path(model).stem().string();
+        const auto source = paths::fromUtf8(model);
+        id = paths::utf8(source.stem());
         for (auto &[k, v] : families)
             if (id.starts_with(k)) {
                 family = k;
@@ -36,13 +39,9 @@ struct Architecture {
                 task = k;
         require(!task.empty(), "unknown task suffix");
         fs::path path = root / "configs/models" / info.dir / (family + tasks.at(task).suffix + ".yaml");
-        if (model.ends_with(".yaml") && fs::exists(model))
-            path = model;
+        if (model.ends_with(".yaml") && fs::exists(source))
+            path = source;
         require(fs::exists(path), "unsupported model/task " + id);
-        cfg = YAML::LoadFile(path.string());
+        cfg = io::loadYaml(path);
     }
-};
-struct Predictions {
-    vector<T> many, one;
-    T proto, dense, aux;
 };

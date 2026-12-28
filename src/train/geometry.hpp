@@ -1,13 +1,13 @@
 #pragma once
-#include "data.hpp"
-HD float sig(float x) { return 1.f / (1.f + expf(-x)); }
-HD float bce(float x, float t) { return fmaxf(x, 0) - x * t + log1pf(expf(-fabsf(x))); }
-HD float sq(float x) { return x * x; }
+#include "data/data.hpp"
+GPU_HD inline float sig(float x) { return 1.f / (1.f + expf(-x)); }
+GPU_HD inline float bce(float x, float t) { return fmaxf(x, 0) - x * t + log1pf(expf(-fabsf(x))); }
+GPU_HD inline float sq(float x) { return x * x; }
 struct Box {
     float x, y, w, h, a;
 };
-HD Box boxOf(const Object &o) { return {o.x, o.y, o.w, o.h, o.angle}; }
-HD float iou(Box a, Box b, bool ciou = false) {
+GPU_HD inline Box boxOf(const Object &o) { return {o.x, o.y, o.w, o.h, o.angle}; }
+GPU_HD inline float iou(Box a, Box b, bool ciou = false) {
     float l = fmaxf(a.x - a.w / 2, b.x - b.w / 2), r = fminf(a.x + a.w / 2, b.x + b.w / 2),
           t = fmaxf(a.y - a.h / 2, b.y - b.h / 2), d = fminf(a.y + a.h / 2, b.y + b.h / 2);
     float inter = fmaxf(0, r - l) * fmaxf(0, d - t), i = inter / (a.w * a.h + b.w * b.h - inter + 1e-7f);
@@ -17,13 +17,13 @@ HD float iou(Box a, Box b, bool ciou = false) {
           v = .40528473f * sq(atan2f(a.w, a.h) - atan2f(b.w, b.h));
     return i - (sq(a.x - b.x) + sq(a.y - b.y)) / (cw * cw + ch * ch + 1e-6f) - v * v / (1 - i + v + 1e-6f);
 }
-HD void covariance(Box a, float &u, float &v, float &r) {
+GPU_HD inline void covariance(Box a, float &u, float &v, float &r) {
     float c = cosf(a.a), s = sinf(a.a), w = sq(a.w) / 12, h = sq(a.h) / 12;
     u = w * c * c + h * s * s;
     v = w * s * s + h * c * c;
     r = (w - h) * s * c;
 }
-HD float probiou(Box a, Box b) {
+GPU_HD inline float probiou(Box a, Box b) {
     float u, v, r, l, m, n;
     covariance(a, u, v, r);
     covariance(b, l, m, n);
@@ -37,7 +37,7 @@ struct Grid {
     T levels[3];
     int A, S, R, C;
     bool rot;
-    HD T loc(int &j) const {
+    GPU_HD T loc(int &j) const {
         for (int i = 0; i < 2; i++) {
             if (j < levels[i].hw())
                 return levels[i];
@@ -45,7 +45,7 @@ struct Grid {
         }
         return levels[2];
     }
-    HD float prob(T t, int b, int p, int side, float *pr = nullptr) const {
+    GPU_HD float prob(T t, int b, int p, int side, float *pr = nullptr) const {
         if (R == 1)
             return t.x[t.at(b, side, p)];
         float hi = -INFINITY, s = 0, v = 0;
@@ -63,7 +63,7 @@ struct Grid {
                 pr[k] /= s;
         return v / s;
     }
-    HD Box decode(int b, int j) const {
+    GPU_HD Box decode(int b, int j) const {
         T t = loc(j);
         float s = S / t.w, x = (j % t.w + .5f) * s, y = (j / t.w + .5f) * s;
         float l = prob(t, b, j, 0), u = prob(t, b, j, 1), r = prob(t, b, j, 2), d = prob(t, b, j, 3), a = 0;

@@ -35,7 +35,7 @@ struct Metrics {
         double result = 0;
         for (auto &[cls, ngt] : truth) {
             auto &v = matches[cls];
-            stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first > b.first; });
+            std::stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first > b.first; });
             for (int l = 0; l < 10; l++) {
                 int tp = 0, total = 0;
                 vector<float> prec(ngt + 1);
@@ -64,7 +64,7 @@ struct Metrics {
                 T y = g.tensor(x.n, 1, x.h, x.w);
                 run(
                     y.size(),
-                    D(int i) { y.x[i] = expf(calA.x[0] * fminf(5, fmaxf(-4, x.x[i])) + calB.x[0]); });
+                    GPU_LAMBDA(int i) { y.x[i] = expf(calA.x[0] * fminf(5, fmaxf(-4, x.x[i])) + calB.x[0]); });
                 x = g.up(y, S / y.w, true);
             }
             auto a = readgpu(x.x, x.size());
@@ -106,7 +106,7 @@ struct Metrics {
         Grid grid{{xs[0], xs[1], xs[2]}, A, S, R, C, rot};
         float *res = g.tmp.alloc(b.n * A * 7);
         run(
-            b.n * A, D(int i) {
+            b.n * A, GPU_LAMBDA(int i) {
                 int q = i / A, j = i % A;
                 Box y = grid.decode(q, j);
                 T t = grid.loc(j);
@@ -150,11 +150,11 @@ struct Metrics {
                 if (v[5] >= .001f)
                     cand.push_back({v[5], int(v[6]), j, {v[0], v[1], v[2], v[3], v[4]}});
             }
-            sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.conf > b.conf; });
+            std::sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.conf > b.conf; });
             for (auto &d : cand) {
                 if (kept.size() >= 300)
                     break;
-                if (R != 1 && any_of(kept.begin(), kept.end(), [&](auto &k) {
+                if (R != 1 && std::any_of(kept.begin(), kept.end(), [&](auto &k) {
                         return k.cls == d.cls && (rot ? probiou(k.box, d.box) : iou(k.box, d.box)) > .7f;
                     }))
                     continue;

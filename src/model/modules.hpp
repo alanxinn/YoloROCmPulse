@@ -12,7 +12,7 @@ inline T Network::attention(T x, Str p) {
     for (int i = 0; i < B; i++)
         g.gemm(q.x + i * k * N, key.x + i * k * N, a.x + i * N * N, N, N, k, true, false, 0, scale);
     run(
-        B * N, D(int i) {
+        B * N, GPU_LAMBDA(int i) {
             float *l = a.x + i * N, m = -INFINITY, s = 0;
             for (int j = 0; j < N; j++)
                 m = fmaxf(m, l[j]);
@@ -31,7 +31,7 @@ inline T Network::attention(T x, Str p) {
             g.gemm(y.g + i * d * N, v.x + i * d * N, a.g + i * N * N, N, N, d, true);
         }
         run(
-            B * N, D(int i) {
+            B * N, GPU_LAMBDA(int i) {
                 float *l = a.x + i * N, *u = a.g + i * N, s = 0;
                 for (int j = 0; j < N; j++)
                     s += l[j] * u[j];

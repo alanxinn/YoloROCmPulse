@@ -1,8 +1,15 @@
 #pragma once
-#include "cli.hpp"
+#include "common/cli.hpp"
+#include "io/assets.hpp"
+#include "io/checkpoint.hpp"
 #include "metrics.hpp"
-#include "assets.hpp"
-#include "checkpoint.hpp"
+#include "optim.hpp"
+
+#include <chrono>
+#include <fstream>
+#include <numbers>
+#include <sstream>
+
 struct Trainer {
     Args &args;
     fs::path base;
@@ -11,7 +18,7 @@ struct Trainer {
         bool only = a.mode == "val";
         require(only || a.mode == "train", "specify train or val");
         Str model = a.get("model", "yolo26n" + tasks.at(a.task.empty() ? "detect" : a.task).suffix + ".pt");
-        fs::path file = model;
+        fs::path file = paths::fromUtf8(model);
         if (!fs::exists(file) && fs::is_regular_file(base / "weights" / file))
             file = base / "weights" / file;
         bool full = file.extension() == ".ckpt", safe = file.extension() == ".safetensors",
@@ -22,7 +29,7 @@ struct Trainer {
             state = checkpoint::load(file);
         Str architecture = full || safe ? state.model + ".yaml" : model;
         unique_ptr<checkpoint::Archive> renamed;
-        if (file.extension() == ".pt" && fs::exists(file) && !file.filename().string().starts_with("yolo")) {
+        if (file.extension() == ".pt" && fs::exists(file) && !paths::utf8(file.filename()).starts_with("yolo")) {
             renamed = make_unique<checkpoint::Archive>(file);
             require(
                 !renamed->architecture.empty(),
@@ -53,7 +60,7 @@ struct Trainer {
         Network net(g, arch, ds.nc, ds.nk, ds.dim);
         g.begin(false);
         auto init = g.tensor(1, 3, 64, 64, false);
-        GPU(hipMemset(init.x, 0, init.size() * 4));
+        gpu::zero(init.x, init.size());
         net.forward(init);
         int64_t params = 0;
         for (auto &[name, p] : g.params)
@@ -63,12 +70,12 @@ struct Trainer {
         if ((file.extension() == ".pt" && !a.get("pretrained").ends_with(".pt") &&
              a.flag("pretrained", true)) ||
             a.get("pretrained").ends_with(".pt")) {
-            auto from = a.get("pretrained").ends_with(".pt") ? fs::path(a.get("pretrained")) : file;
+            auto from = a.get("pretrained").ends_with(".pt") ? paths::fromUtf8(a.get("pretrained")) : file;
             if (!fs::exists(from))
                 from = base / "weights" / from;
             if (!fs::exists(from) && from.filename() == arch.id + ".pt" && model == arch.id + ".pt")
                 from = checkpoint::official(base, arch);
-            require(fs::exists(from), "missing official weight " + from.string() +
+            require(fs::exists(from), "missing official weight " + paths::utf8(from) +
                                           ". Put the .pt in weights/ or specify a local file.");
             if (!renamed || from != file)
                 renamed = make_unique<checkpoint::Archive>(from);
@@ -81,7 +88,7 @@ struct Trainer {
                     "model must be YAML, .pt, .ckpt or .safetensors");
         Str amp = a.get("amp", "True");
         for (char &c : amp)
-            c = tolower(c);
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         require(set<Str>{"true", "false", "fp16", "fp32", "bf16", "1", "0"}.contains(amp), "unsupported amp");
         int precision = amp == "true" || amp == "fp16" || amp == "1" ? 16 : amp == "bf16" ? 17 : 0;
         Loss loss{g, ds};
@@ -111,7 +118,7 @@ struct Trainer {
                     cout << "val images=" << j + b.n << "/" << ds.val.size() << endl;
             }
             double value = total / ds.val.size(), score = metrics.score();
-            require(isfinite(score), "invalid metric");
+            require(std::isfinite(score), "invalid metric");
             cout << "val_loss=" << value << " " << metrics.label() << "=" << score << endl;
             return pair{value, score};
         };
@@ -139,7 +146,7 @@ struct Trainer {
             require(state.optimizer == opt.kind, "optimizer mismatch");
             checkpoint::load(file, &g, true);
             opt.steps = state.steps;
-            istringstream stream(state.rng);
+            std::istringstream stream(state.rng);
             require(bool(stream >> rng), "bad RNG in checkpoint");
         } else {
             state = {};
@@ -150,21 +157,24 @@ struct Trainer {
         }
         require(epochs > state.epoch, "set epochs greater than saved epoch");
         bool save = a.flag("save", true), val = a.flag("val", true);
-        fs::path dir = fs::path(a.get("project", (base / "runs" / task).string())) / a.get("name", "train");
+        const auto project = a.v.contains("project") ? paths::fromUtf8(a.get("project")) : base / "runs" / task;
+        fs::path dir = project / paths::fromUtf8(a.get("name", "train"));
         if (resume && !a.v.contains("project") && !a.v.contains("name"))
             dir = fs::absolute(file).parent_path().parent_path();
         else if (!a.flag("exist_ok")) {
             auto orig = dir;
-            for (int i = 2; fs::exists(dir); i++)
-                dir = orig.string() + to_string(i);
+            for (int i = 2; fs::exists(dir); i++) {
+                dir = orig;
+                dir += to_string(i);
+            }
         }
         fs::create_directories(dir / "weights");
-        cout << "run=" << dir.string() << " optimizer=" << opt.kind << " precision="
+        cout << "run=" << paths::utf8(dir) << " optimizer=" << opt.kind << " precision="
              << (precision == 16 ? "fp16"
                  : precision     ? "bf16"
                                  : "fp32")
              << endl;
-        ofstream cfg(dir / (resume ? "resume.yaml" : "args.yaml"));
+        std::ofstream cfg(dir / (resume ? "resume.yaml" : "args.yaml"));
         YAML::Node opts;
         for (auto &[k, v] : a.v)
             opts[k] = v;
@@ -176,19 +186,20 @@ struct Trainer {
         opts["batch"] = batch;
         opts["optimizer"] = opt.kind;
         cfg << opts << endl;
-        ofstream csv(dir / "results.csv", resume ? ios::app : ios::out);
+        std::ofstream csv(dir / "results.csv", resume ? std::ios::app : std::ios::out);
         if (csv.tellp() == 0)
             csv << "epoch,steps,lr,train_loss,val_loss," << Metrics(ds).label()
                 << ",grad_norm,positives,seconds,used_MiB" << endl;
         for (int ep = state.epoch; ep < epochs; ep++) {
-            auto started = chrono::steady_clock::now();
+            auto started = std::chrono::steady_clock::now();
             ds.train = sortedTrain;
-            shuffle(ds.train.begin(), ds.train.end(), rng);
+            std::shuffle(ds.train.begin(), ds.train.end(), rng);
             if (epochs - ep <= a.integer("close_mosaic", 10))
                 ds.mosaic = 0;
             float t = float(ep) / max(1, epochs - 1);
             loss.ratio = .8f - .7f * t;
-            float lr = lr0 * (lrf + (1 - lrf) * (a.flag("cos_lr") ? .5f * (1 + cosf(t * M_PI)) : 1 - t));
+            float lr = lr0 * (lrf + (1 - lrf) *
+                                    (a.flag("cos_lr") ? .5f * (1 + cosf(t * std::numbers::pi)) : 1 - t));
             int accum = 0;
             double trainLoss = 0, norm = 0;
             int positives = 0, updates = 0;
@@ -205,16 +216,15 @@ struct Trainer {
                 trainLoss += report.value * b.n;
                 positives += report.positives;
                 g.back();
-                auto now = chrono::steady_clock::now();
-                if (!i || now - lastPrint > chrono::seconds(45) || i + 1 == nb) {
+                auto now = std::chrono::steady_clock::now();
+                if (!i || now - lastPrint > std::chrono::seconds(45) || i + 1 == nb) {
                     syncGPU();
-                    now = chrono::steady_clock::now();
-                    size_t free, total;
-                    GPU(hipMemGetInfo(&free, &total));
-                    double secs = chrono::duration<double>(now - started).count();
+                    now = std::chrono::steady_clock::now();
+                    const auto used = gpu::usedMiB();
+                    double secs = std::chrono::duration<double>(now - started).count();
                     cout << "train epoch=" << ep + 1 << "/" << epochs << " batch=" << i + 1 << "/" << nb
                          << " images=" << pos + b.n << "/" << ds.train.size() << " loss=" << trainLoss / (pos + b.n)
-                         << " images/s=" << (pos + b.n) / secs << " used_MiB=" << ((total - free) >> 20) << endl;
+                         << " images/s=" << (pos + b.n) / secs << " used_MiB=" << used << endl;
                     lastPrint = now;
                 }
                 accum++;
@@ -254,7 +264,7 @@ struct Trainer {
                 state.stale++;
             state.steps = opt.steps;
             state.epoch = ep + 1;
-            ostringstream rr;
+            std::ostringstream rr;
             rr << rng;
             state.rng = rr.str();
             if (save) {
@@ -265,16 +275,15 @@ struct Trainer {
                 if (period > 0 && state.epoch % period == 0)
                     checkpoint::save(wd / ("epoch" + to_string(state.epoch) + ".ckpt"), g, state, true);
             }
-            size_t free, total;
-            GPU(hipMemGetInfo(&free, &total));
-            double secs = chrono::duration<double>(chrono::steady_clock::now() - started).count();
+            const auto used = gpu::usedMiB();
+            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             csv << ep + 1 << "," << opt.steps << "," << opt.lr << "," << trainLoss << ",";
             if (val)
                 csv << stats.first;
             csv << ",";
             if (val)
                 csv << stats.second;
-            csv << "," << norm << "," << positives << "," << secs << "," << ((total - free) >> 20) << endl;
+            csv << "," << norm << "," << positives << "," << secs << "," << used << endl;
             if (patience > 0 && state.stale >= patience)
                 break;
         }

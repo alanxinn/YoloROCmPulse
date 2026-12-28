@@ -1,5 +1,15 @@
 #pragma once
-#include "model.hpp"
+#include "core/graph.hpp"
+#include "data/paths.hpp"
+#include "io/image.hpp"
+#include "io/yaml.hpp"
+
+#include <cctype>
+#include <fstream>
+#include <sstream>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/geometry/2d.hpp>
+
 struct Object {
     int b = 0, cls = 0;
     float x = 0, y = 0, w = 0, h = 0, angle = 0;
@@ -30,24 +40,24 @@ struct Dataset {
     float depthScale = 1000;
     float fliplr = .5f, hsv_h = .015f, hsv_s = .7f, hsv_v = .4f, mosaic = 0, mixup = 0;
     Dataset(fs::path base, Str data, Str task) : task(task) {
-        fs::path p = data;
+        fs::path p = paths::fromUtf8(data);
         if (task == "classify") {
             root = fs::is_directory(p) ? p : base / "datasets" / p;
             map<Str, int> names;
             for (auto &e : fs::directory_iterator(root / "train"))
                 if (e.is_directory())
-                    names[e.path().filename().string()] = 0;
+                    names[paths::utf8(e.path().filename())] = 0;
             for (auto &[name, i] : names) {
                 i = nc++;
-                scan(root / "train" / name, train, i);
+                scan(root / "train" / paths::fromUtf8(name), train, i);
                 auto sub = fs::exists(root / "val") ? "val" : "test";
-                scan(root / sub / name, val, i);
+                scan(root / sub / paths::fromUtf8(name), val, i);
             }
         } else {
             if (!fs::exists(p))
-                p = base / "configs/datasets" / data;
-            cfg = YAML::LoadFile(p.string());
-            root = cfg["path"].as<Str>(".");
+                p = base / "configs/datasets" / p;
+            cfg = io::loadYaml(p);
+            root = paths::fromUtf8(cfg["path"].as<Str>("."));
             if (root.is_relative()) {
                 auto local = p.parent_path() / root;
                 root = fs::exists(local / "images") ? local : base / "datasets" / root;
@@ -79,48 +89,44 @@ struct Dataset {
                 auto &items = Str(split) == "train" ? train : val;
                 if (v.IsSequence())
                     for (auto n : v)
-                        scan(root / n.as<Str>(), items);
+                        scan(root / paths::fromUtf8(n.as<Str>()), items);
                 else
-                    scan(root / v.as<Str>(), items);
+                    scan(root / paths::fromUtf8(v.as<Str>()), items);
             }
         }
         require(nc > 0 && !train.empty() && !val.empty(), "empty data or missing classes");
         for (auto list : {&train, &val})
-            sort(list->begin(), list->end(), [](auto &a, auto &b) { return a.file < b.file; });
+            std::sort(list->begin(), list->end(), [](auto &a, auto &b) { return a.file < b.file; });
         cout << data << " train=" << train.size() << " val=" << val.size() << " nc=" << nc << endl;
     }
     void scan(fs::path p, vector<Item> &items, int c = -1) {
         if (p.extension() == ".txt") {
-            ifstream in(p);
+            std::ifstream in(p);
             Str line;
-            while (getline(in, line))
+            while (getline(in, line)) {
+                if (line.ends_with('\r'))
+                    line.pop_back();
                 if (!line.empty())
-                    items.push_back({p.parent_path() / line, c});
+                    items.push_back({p.parent_path() / paths::fromUtf8(line), c});
+            }
             return;
         }
         for (auto &e : fs::recursive_directory_iterator(p))
             if (e.is_regular_file()) {
-                Str ext = e.path().extension();
+                Str ext = paths::utf8(e.path().extension());
                 for (char &v : ext)
-                    v = tolower(v);
+                    v = static_cast<char>(std::tolower(static_cast<unsigned char>(v)));
                 if (set<Str>{".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"}.contains(ext))
                     items.push_back({e.path(), c});
             }
     }
-    fs::path label(fs::path image, Str dir, Str ext) {
-        Str s = fs::absolute(image).string();
-        size_t i = s.rfind("/images/");
-        if (i != Str::npos)
-            s.replace(i, 8, "/" + dir + "/");
-        return fs::path(s).replace_extension(ext);
-    }
     void sample(Item item, int b, Batch &out, cv::Mat &canvas, int side, int ox, int oy, bool aug,
                 mt19937 &rng) {
         int S = out.S;
-        auto uniform = [&]() { return generate_canonical<float, 24>(rng); };
+        auto uniform = [&]() { return std::generate_canonical<float, 24>(rng); };
         bool mirror = aug && uniform() < fliplr && (task != "pose" || !flip.empty());
-        cv::Mat im = cv::imread(item.file);
-        require(!im.empty(), "invalid image " + item.file.string());
+        cv::Mat im = io::readImage(item.file);
+        require(!im.empty(), "invalid image " + paths::utf8(item.file));
         if (mirror)
             cv::flip(im, im, 1);
         float sc = side / float(max(im.rows, im.cols));
@@ -138,37 +144,37 @@ struct Dataset {
         }
         if (task == "semantic" || task == "depth") {
             bool dep = task == "depth";
-            fs::path p = label(item.file, dep ? "depth" : cfg["masks_dir"].as<Str>("masks"), ".png");
-            auto mask = cv::imread(p, cv::IMREAD_UNCHANGED);
+            fs::path p = dataset::labelPath(item.file, dep ? "depth" : cfg["masks_dir"].as<Str>("masks"), ".png");
+            auto mask = io::readImage(p, cv::IMREAD_UNCHANGED);
             require(!mask.empty() && mask.type() == (dep ? CV_16UC1 : CV_8UC1),
-                    "invalid target " + p.string());
+                    "invalid target " + paths::utf8(p));
             if (mirror)
                 cv::flip(mask, mask, 1);
             cv::resize(mask, mask, {W, H}, 0, 0, cv::INTER_NEAREST);
             for (int r = 0; r < H; r++)
                 for (int c = 0; c < W; c++)
                     out.dense[(b * S + r + U) * S + L + c] =
-                        dep ? mask.at<uint16_t>(r, c) / depthScale : lut[mask.at<uchar>(r, c)];
+                        dep ? mask.at<uint16_t>(r, c) / depthScale : lut[mask.at<unsigned char>(r, c)];
             return;
         }
-        auto path = label(item.file, "labels", ".txt");
-        ifstream f(path);
+        auto path = dataset::labelPath(item.file, "labels", ".txt");
+        std::ifstream f(path);
         Str line;
         while (getline(f, line)) {
-            istringstream is(line);
+            std::istringstream is(line);
             Object o;
             o.b = b;
             if (!(is >> o.cls))
                 continue;
-            require(o.cls >= 0 && o.cls < nc, "invalid class " + path.string());
+            require(o.cls >= 0 && o.cls < nc, "invalid class " + paths::utf8(path));
             V v;
             float u;
             while (is >> u) {
-                require(isfinite(u), "nonfinite label");
+                require(std::isfinite(u), "nonfinite label");
                 v.push_back(u);
             }
             if (task == "segment" || task == "obb" || (task == "detect" && v.size() > 4)) {
-                require(v.size() >= 6 && v.size() % 2 == 0, "invalid polygon " + path.string());
+                require(v.size() >= 6 && v.size() % 2 == 0, "invalid polygon " + paths::utf8(path));
                 vector<cv::Point2f> pts;
                 vector<cv::Point> poly;
                 float x0 = S, y0 = S, x1 = 0, y1 = 0;
@@ -208,7 +214,7 @@ struct Dataset {
                     cv::fillPoly(mask, vector<vector<cv::Point>>{poly}, 1);
                 }
             } else {
-                require(v.size() == 4 + (task == "pose" ? nk * dim : 0), "label shape " + path.string());
+                require(v.size() == 4 + (task == "pose" ? nk * dim : 0), "label shape " + paths::utf8(path));
                 o.x = X(v[0]);
                 o.y = Y(v[1]);
                 o.w = W * v[2];
@@ -231,7 +237,7 @@ struct Dataset {
         out.pixels.resize(size_t(n) * 3 * S * S);
         out.dense.resize(task == "classify" ? n : (task == "semantic" || task == "depth" ? n * S * S : 0),
                          task == "semantic" ? 255 : 0);
-        auto rand01 = [&]() { return generate_canonical<float, 24>(rng); };
+        auto rand01 = [&]() { return std::generate_canonical<float, 24>(rng); };
         for (int b = 0; b < n; b++) {
             bool multi = task == "detect" || task == "segment" || task == "pose" || task == "obb";
             cv::Mat im(S, S, CV_8UC3, cv::Scalar::all(114));
@@ -253,8 +259,8 @@ struct Dataset {
                 for (auto it = im.begin<cv::Vec3b>(); it != im.end<cv::Vec3b>(); it++) {
                     auto &a = *it;
                     a[0] = (a[0] + h + 180) % 180;
-                    a[1] = cv::saturate_cast<uchar>(a[1] * s);
-                    a[2] = cv::saturate_cast<uchar>(a[2] * v);
+                    a[1] = cv::saturate_cast<unsigned char>(a[1] * s);
+                    a[2] = cv::saturate_cast<unsigned char>(a[2] * v);
                 }
                 cv::cvtColor(im, im, cv::COLOR_HSV2BGR);
             }

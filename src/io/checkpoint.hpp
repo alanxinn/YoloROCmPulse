@@ -1,5 +1,11 @@
 #pragma once
-#include "optim.hpp"
+#include "core/graph.hpp"
+#include "io/yaml.hpp"
+
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
 namespace checkpoint {
 struct State {
     int epoch = 0, steps = 0, stale = 0;
@@ -13,7 +19,7 @@ struct Slot {
     int size;
     vector<int> shape;
 };
-vector<Slot> slots(Graph &g, bool full) {
+inline vector<Slot> slots(Graph &g, bool full) {
     vector<Slot> a;
     for (auto &[k, p] : g.params) {
         auto add = [&](Str name, float *v) {
@@ -29,17 +35,17 @@ vector<Slot> slots(Graph &g, bool full) {
     }
     return a;
 }
-Str quote(const Str &s) {
-    ostringstream out;
+inline Str quote(const Str &s) {
+    std::ostringstream out;
     for (char c : s)
         require((unsigned char)c >= 32, "bad control char");
-    out << quoted(s);
+    out << std::quoted(s);
     return out.str();
 }
-void save(fs::path path, Graph &g, State state, bool full) {
+inline void save(fs::path path, Graph &g, State state, bool full) {
     auto items = slots(g, full);
-    ostringstream h;
-    h << setprecision(10);
+    std::ostringstream h;
+    h << std::setprecision(10);
     h << "{\"__metadata__\": {\"model\": " << quote(state.model) << ", \"data\": " << quote(state.data)
       << ", \"epoch\": \"" << state.epoch << "\", \"steps\": \"" << state.steps << "\", \"stale\": \""
       << state.stale << "\", \"best\": \"" << state.best << "\", \"scale\": \"" << state.lossScale
@@ -59,9 +65,10 @@ void save(fs::path path, Graph &g, State state, bool full) {
     while (header.size() % 8)
         header += ' ';
     uint64_t len = header.size();
-    auto tmp = path.string() + ".partial";
-    ofstream out(tmp, ios::binary);
-    out.exceptions(ios::failbit | ios::badbit);
+    auto tmp = path;
+    tmp += ".partial";
+    std::ofstream out(tmp, std::ios::binary);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
     out.write((char *)&len, 8);
     out.write(header.data(), len);
     for (auto &a : items) {
@@ -71,9 +78,9 @@ void save(fs::path path, Graph &g, State state, bool full) {
     out.close();
     fs::rename(tmp, path);
 }
-State load(fs::path file, Graph *g = nullptr, bool full = true) {
-    ifstream f(file, ios::binary);
-    f.exceptions(ios::badbit | ios::failbit);
+inline State load(fs::path file, Graph *g = nullptr, bool full = true) {
+    std::ifstream f(file, std::ios::binary);
+    f.exceptions(std::ios::badbit | std::ios::failbit);
     uint64_t n;
     f.read((char *)&n, 8);
     require(n < 64 * 1024 * 1024, "bad checkpoint");

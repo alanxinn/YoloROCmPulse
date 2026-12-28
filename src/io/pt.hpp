@@ -1,5 +1,27 @@
 #pragma once
-#include "core.hpp"
+#include "common/paths.hpp"
+#include "core/graph.hpp"
+
+#include <bit>
+#include <cstring>
+#include <unordered_map>
+#include <zip.h>
+
+// Decode IEEE 754 binary16 without compiler-specific half-precision runtime helpers.
+inline float decodeFloat16(uint16_t bits) {
+    const uint32_t sign = uint32_t(bits & 0x8000u) << 16;
+    const uint32_t exponent = (bits >> 10) & 31u;
+    const uint32_t fraction = bits & 1023u;
+    if (exponent == 0) {
+        const float magnitude = std::ldexp(float(fraction), -24);
+        return sign ? -magnitude : magnitude;
+    }
+    const uint32_t value = exponent == 31
+        ? sign | 0x7f800000u | (fraction << 13)
+        : sign | ((exponent + 112u) << 23) | (fraction << 13);
+    return std::bit_cast<float>(value);
+}
+
 // A data-only reader for ZIP checkpoints. GLOBAL, NEWOBJ and REDUCE are
 // inert labels. No pickle callable, module, user hook or external command runs.
 namespace checkpoint {
@@ -19,7 +41,7 @@ struct Reader {
     Str data;
     size_t pos = 0;
     vector<P> stack;
-    unordered_map<unsigned, P> memo;
+    std::unordered_map<unsigned, P> memo;
     P make(Str s = "", long long n = 0) {
         auto a = make_shared<Node>();
         a->text = s;
@@ -209,8 +231,8 @@ struct Archive {
                 walk(v, prefix + k + ".", depth + 1);
     }
     Archive(fs::path file) {
-        z.reset(zip_open(file.c_str(), ZIP_RDONLY, nullptr));
-        require(bool(z), "cannot open .pt " + file.string());
+        z.reset(zip_open(paths::utf8(file).c_str(), ZIP_RDONLY, nullptr));
+        require(bool(z), "cannot open .pt " + paths::utf8(file));
         for (int i = 0; i < zip_get_num_entries(z.get(), 0); i++) {
             Str s = zip_get_name(z.get(), i, 0);
             if (s.ends_with("data.pkl")) {
@@ -225,10 +247,10 @@ struct Archive {
                 continue;
             if (auto y = model->get("yaml"))
                 if (auto id = y->get("yaml_file"))
-                    architecture = fs::path(id->text).stem().string();
+                    architecture = paths::utf8(paths::fromUtf8(id->text).stem());
             if (architecture.empty())
                 if (auto id = model->get("yaml_file"))
-                    architecture = fs::path(id->text).stem().string();
+                    architecture = paths::utf8(paths::fromUtf8(id->text).stem());
             if (architecture.ends_with("-depth-log"))
                 architecture.resize(architecture.size() - 4);
             walk(model, "");
@@ -281,12 +303,12 @@ struct Archive {
                 stride *= shape[j];
             }
             if (fp32)
-                memcpy(out.data(), buf.data() + 4 * off, z * 4);
+                std::memcpy(out.data(), buf.data() + 4 * off, z * 4);
             else
                 for (int i = 0; i < z; i++) {
                     uint16_t h;
-                    memcpy(&h, buf.data() + 2 * (off + i), 2);
-                    out[i] = fp16 ? float(bit_cast<_Float16>(h)) : bit_cast<float>(unsigned(h) << 16);
+                    std::memcpy(&h, buf.data() + 2 * (off + i), 2);
+                    out[i] = fp16 ? decodeFloat16(h) : std::bit_cast<float>(unsigned(h) << 16);
                 }
             writegpu(p.t.x, out);
             loaded++;

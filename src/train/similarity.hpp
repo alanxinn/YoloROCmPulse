@@ -3,20 +3,20 @@
 // has at most five coordinates, so no device-side tape is necessary.
 struct Dual {
     float v, d;
-    HD Dual(float value = 0, float grad = 0) : v(value), d(grad) {}
+    GPU_HD Dual(float value = 0, float grad = 0) : v(value), d(grad) {}
 };
-HD Dual operator+(Dual a, Dual b) { return {a.v + b.v, a.d + b.d}; }
-HD Dual operator-(Dual a, Dual b) { return {a.v - b.v, a.d - b.d}; }
-HD Dual operator*(Dual a, Dual b) { return {a.v * b.v, a.d * b.v + b.d * a.v}; }
-HD Dual operator/(Dual a, Dual b) { return {a.v / b.v, (a.d - b.d * (a.v / b.v)) / b.v}; }
-HD Dual square(Dual a) { return a * a; }
-HD Dual root(Dual a) {
+GPU_HD inline Dual operator+(Dual a, Dual b) { return {a.v + b.v, a.d + b.d}; }
+GPU_HD inline Dual operator-(Dual a, Dual b) { return {a.v - b.v, a.d - b.d}; }
+GPU_HD inline Dual operator*(Dual a, Dual b) { return {a.v * b.v, a.d * b.v + b.d * a.v}; }
+GPU_HD inline Dual operator/(Dual a, Dual b) { return {a.v / b.v, (a.d - b.d * (a.v / b.v)) / b.v}; }
+GPU_HD inline Dual square(Dual a) { return a * a; }
+GPU_HD inline Dual root(Dual a) {
     float v = sqrtf(fmaxf(0, a.v));
     return {v, v > 1e-9f ? .5f * a.d / v : 0};
 }
-HD Dual dmax(Dual a, Dual b) { return a.v > b.v ? a : b; }
-HD Dual dmin(Dual a, Dual b) { return a.v < b.v ? a : b; }
-HD float similarityGrad(Box a, Box b, int i, bool rotated) {
+GPU_HD inline Dual dmax(Dual a, Dual b) { return a.v > b.v ? a : b; }
+GPU_HD inline Dual dmin(Dual a, Dual b) { return a.v < b.v ? a : b; }
+GPU_HD inline float similarityGrad(Box a, Box b, int i, bool rotated) {
     Dual x(a.x, i == 0), y(a.y, i == 1), w(a.w, i == 2), h(a.h, i == 3), theta(a.a, i == 4);
     Dual dx = x - b.x, dy = y - b.y;
     if (!rotated) {

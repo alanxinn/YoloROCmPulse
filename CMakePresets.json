@@ -1,0 +1,37 @@
+{
+  "version": 2,
+  "cmakeMinimumRequired": { "major": 3, "minor": 20, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}",
+        "GPU_ARCH": "gfx1100",
+        "YOLO_BACKEND": "ROCm"
+      }
+    },
+    {
+      "name": "linux",
+      "displayName": "Linux / ROCm",
+      "inherits": "base"
+    },
+    {
+      "name": "windows",
+      "displayName": "Windows x64 / VS 2022 + AMD Clang",
+      "inherits": "base",
+      "architecture": { "value": "x64", "strategy": "external" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "linux", "configurePreset": "linux" },
+    { "name": "windows", "configurePreset": "windows" }
+  ],
+  "testPresets": [
+    { "name": "linux", "configurePreset": "linux", "output": { "outputOnFailure": true } },
+    { "name": "windows", "configurePreset": "windows", "output": { "outputOnFailure": true } }
+  ]
+}

@@ -225,9 +225,11 @@ struct Trainer {
                 ds.mosaic = 0;
             float t = float(ep) / max(1, epochs - 1);
             loss.ratio = .8f - .7f * t;
-            // Upstream default schedule is one_cycle (cosine); cos_lr=False restores legacy linear decay.
-            float lr = lr0 * (lrf + (1 - lrf) *
-                                    (a.flag("cos_lr", true) ? .5f * (1 + cosf(t * std::numbers::pi)) : 1 - t));
+            // Upstream 8.4.264 default is cos_lr=False: linear decay max(1-x/epochs,0)*(1-lrf)+lrf
+            // (trainer.py _setup_scheduler); cos_lr=True switches to one_cycle cosine 1->lrf.
+            float decay = a.flag("cos_lr", false) ? .5f * (1 + cosf(t * std::numbers::pi))
+                                                  : max(1.f - float(ep) / epochs, 0.f);
+            float lr = lr0 * (lrf + (1 - lrf) * decay);
             int accum = 0;
             double trainLoss = 0, norm = 0;
             int positives = 0, updates = 0;

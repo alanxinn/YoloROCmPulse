@@ -18,7 +18,7 @@
 | MuSGD head boost | 最终 head 的 `cv3`/`one2one_cv3`（及 segment proto/semseg）参数 lr×3 | 相同（`Param.lrScale`，按 `Network::headIndex` 前缀匹配） |
 | MuSGD muon 适用维度 | ndim ∈ {2, 4} 的矩阵 | 相同（原仅 4D，已扩展 2D） |
 | AMP loss scale | GradScaler 默认 init_scale=65536、growth_interval=2000 | 相同（原 128/200，已改） |
-| 默认 lr 调度 | one_cycle（余弦 1→lrf） | 相同（`cos_lr` 默认 True；`cos_lr=False` 保留旧线性衰减） |
+| 默认 lr 调度 | `default.yaml:33` 为 `cos_lr: False`，默认**线性**衰减 `max(1-x/epochs,0)*(1-lrf)+lrf`；`cos_lr=True` 时 one_cycle 余弦 1→lrf | 已对齐（2026-12-29 修正，原记录「默认 True 一致」有误）：本地默认改为 `False` 线性（分母 `epochs`，与上游同式）；`cos_lr=True` 余弦 one_cycle 与上游同式 |
 | EMA | `decay*(1-exp(-step/2000))`，decay=.9999 | 原本一致 |
 | close_mosaic 默认 | 10 | 原本一致 |
 

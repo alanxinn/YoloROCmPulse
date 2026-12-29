@@ -21,7 +21,7 @@
 | 3 | §6.5/§1.4 Pose OKS 面积因子 0.53（assigner + metrics 两处） | ✅ 已修复并验证（2026-12-29，见 §1.4/§6.5） |
 | 4 | §6.5 Seg 指标评估范围：全图 mask_iou 代替仅框内统计 | ✅ 已核实为误读并回改为精确对齐上游（2026-12-29，见 §6.5） |
 | 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ✅ 已修复并验证（2026-12-29，见 §1.4） |
-| 6 | §1.3 widen_thin_boxes / min_stride 门控 | ⬜ 待处理 |
+| 6 | §1.3 widen_thin_boxes / min_stride 门控 | ✅ 已修复并验证（2026-12-29，见 §1.3） |
 | 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ⬜ 待处理 |
 | 8 | §5.4 增强缺失：RandomPerspective（translate/scale）、CutMix、CopyPaste、flipud、bgr | ⬜ 待处理 |
 | 9 | §6.5 Classify fitness `(top1+top5)/2` | ⬜ 待处理 |
@@ -62,10 +62,11 @@
 
 ### 1.3 细粒度 stride 选择（widen_thin_boxes / min_stride）
 
-- 🔴 **上游 `widen_thin_boxes` 与本地固定阈值不同**
-  - 上游：`reach = 2*(reg_max-1)`（reg_max=16 时 reach=30）或 30；`stride.masked_fill_((long > reach*fine) & (short > coarse/3), coarse)`；`floor = (stride*1.001).clamp(min=stride_val) * mask_gt`；返回每个 GT 的 `min_stride`，并用 `anc_strides >= min_stride` 门控候选。
-  - 本地：固定 `o.w < 8 ? 16 : o.w` 作为细粒度阈值，**无 stride 门控**。
-  - 影响：细长框（如行人、杆状物）的 stride 分配不同；本地缺少「anchor stride 不得小于 GT min_stride」的约束，可能把极小 GT 分配给更细的 stride 层。
+- ✅ **已修复并验证（2026-12-29）**
+  - 上游：`widen_thin_boxes` 先按 `reach = 2*(reg_max-1)`（无 DFL 头取 30）逐层晋升最细 stride（`long > reach*fine && short > coarse/3` → 取 `coarse`），再以 `floor = (stride*1.001).clamp(min=stride_val)` 加宽两边（`stride_val = stride[1]`，标准金字塔为 16），`short >= floor` 时不门控（`min_stride=0`）；候选需满足 in-box（用加宽后的框）且 `anc_strides >= min_stride`。加宽只作用于候选选择的副本，IoU/overlap 仍用原始框。
+  - 本地（`src/train/detection_loss.hpp`）：已按上游语义实现——stride 列表从网格推导（`S/xs[i].w`，与内核 `stride = S/t.w` 一致），`reach`/`stride_val` 同上；逐 GT 计算 `minStride`、`floorSide`、加宽边 `ww/hh`；in-box 测试与 `minStride > 0 && stride < minStride` 门控用于主候选循环、pose `anyGated` 预扫描（上游 pose 先调 super() 再做 level_range 门控）及 obb 旋转框路径（加宽 w/h 进入旋转投影）；`boxOf(o)` 的 IoU 保持原始框。
+  - 影响：细长框（行人、杆状物）不再被分配给过细的 stride 层；短边 < 16px 的 GT 先加宽到 floor 再选候选。标准 8/16/32 金字塔下 `stride_val=16`，原固定阈值 `o.w < 8 ? 16 : o.w` 被完整语义取代。
+  - 验证：构建 + ctest 通过；detect/seg/pose 冒烟（imgsz=64, 1 epoch）无 NaN。seg 冒烟 `train_loss=41.9086`、`val_loss=5.98308` 与 Task 4 基线一致——smoke GT 框 24×20px（`short=20 >= floor=16 → minStride=0`，加宽后等于原框），本修复只改变细长/长框的候选集，符合预期。
 
 ### 1.4 Pose 标签分配
 

@@ -18,6 +18,10 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
     // kernel's stride = S / t.w exactly.
     int wMax = max(max(xs[0].w, xs[1].w), xs[2].w), wMin = min(min(xs[0].w, xs[1].w), xs[2].w);
     float sMin = S / wMax, sMax = S / wMin;
+    // Upstream TaskAlignedAssigner.widen_thin_boxes inputs: per-level strides derived from the grid (same integer
+    // division as the kernel's stride = S / t.w), stride_val = the second level's stride, and reach = the DFL
+    // span 2*(reg_max-1) (30 for heads without DFL, which also cut long boxes on fine levels).
+    int s0 = S / xs[0].w, s1 = S / xs[1].w, s2 = S / xs[2].w, strideVal = s1, reach = R > 1 ? 2 * (R - 1) : 30;
     // Task-aligned positive selection. Decode once and rank across all pyramid levels.
     run(
         M, GPU_LAMBDA(int m) {
@@ -25,19 +29,38 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
             float top[30] = {}, ov[30] = {};
             int ind[30] = {};
             float side = pose && R == 1 ? sqrtf(o.w * o.h) : 0;
+            // Upstream widen_thin_boxes: promote the finest stride to a coarser level when the box is long
+            // relative to the DFL reach (a coarse level must not more than double a thin box, else all of its
+            // centers miss the box), widen both sides up to floor = max(minStride*1.001, stride_val), and gate
+            // candidates to stride >= minStride (0 when the box was not widened). The widened box is used for
+            // the in-box test only; IoU/overlap keep the original box (upstream widens a copy).
+            float shortSide = fminf(o.w, o.h), longSide = fmaxf(o.w, o.h);
+            int minStride = s0;
+            if (longSide > reach * s0 && shortSide > s1 / 3.f)
+                minStride = s1;
+            if (longSide > reach * s1 && shortSide > s2 / 3.f)
+                minStride = s2;
+            float floorSide = fmaxf(minStride * 1.001f, (float)strideVal);
+            if (shortSide >= floorSide)
+                minStride = 0;
+            float ww = fmaxf(o.w, floorSide), hh = fmaxf(o.h, floorSide);
             bool anyGated = false;
             if (pose && R == 1) {
                 // Upstream PoseTaskAlignedAssigner.select_candidates_in_gts: an anchor passes the level_range
                 // (2, 12) gate when 2*stride <= side <= 12*stride, and the finest/coarsest pyramid levels stay
                 // open regardless of side. A gt the gate would leave without candidates keeps its ungated in-box
-                // candidates (empty fallback), so first check whether any in-box anchor passes the gate.
+                // candidates (empty fallback), so first check whether any in-box anchor passes the gate. Upstream
+                // runs the base select_candidates_in_gts first, so the in-box test here is the widened one plus
+                // the min_stride gate.
                 for (int j = 0; j < A && !anyGated; j++) {
                     int p = j;
                     auto t = grid.loc(p);
                     float stride = S / t.w, ax = (p % t.w + .5f) * stride, ay = (p / t.w + .5f) * stride;
                     float dx = ax - o.x, dy = ay - o.y, u = cosf(o.angle) * dx + sinf(o.angle) * dy,
                           v = cosf(o.angle) * dy - sinf(o.angle) * dx;
-                    if (fabsf(u) >= .5f * (o.w < 8 ? 16 : o.w) || fabsf(v) >= .5f * (o.h < 8 ? 16 : o.h))
+                    if (fabsf(u) >= .5f * ww || fabsf(v) >= .5f * hh)
+                        continue;
+                    if (minStride > 0 && stride < minStride)
                         continue;
                     anyGated = (side >= 2 * stride || stride <= sMin) && (side <= 12 * stride || stride >= sMax);
                 }
@@ -48,7 +71,9 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 float stride = S / t.w, ax = (p % t.w + .5f) * stride, ay = (p / t.w + .5f) * stride;
                 float dx = ax - o.x, dy = ay - o.y, u = cosf(o.angle) * dx + sinf(o.angle) * dy,
                       v = cosf(o.angle) * dy - sinf(o.angle) * dx;
-                if (fabsf(u) >= .5f * (o.w < 8 ? 16 : o.w) || fabsf(v) >= .5f * (o.h < 8 ? 16 : o.h))
+                if (fabsf(u) >= .5f * ww || fabsf(v) >= .5f * hh)
+                    continue;
+                if (minStride > 0 && stride < minStride)
                     continue;
                 Box a = boxes[o.b * A + j], b = boxOf(o);
                 float overlap = rot ? probiou(a, b) : fmaxf(0, iou(a, b, true));

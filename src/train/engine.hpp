@@ -127,21 +127,36 @@ struct Trainer {
             return;
         }
         int freeze = a.integer("freeze", 0);
+        // Note: upstream always freezes .dfl too; local nets have no DFL conv (16 bins inline in
+        // the head's dfl projection), so there is no equivalent layer to freeze here.
         for (auto &[k, p] : g.params)
             if (stoi(k.substr(6)) < freeze)
                 p.frozen = true;
-        Str optimizer = a.get("optimizer", resume ? state.optimizer : "auto");
-        Optimizer opt(g, optimizer, a.flag("ema", true));
-        opt.momentum = a.real("momentum", .937);
-        opt.decay = a.real("weight_decay", .0005);
-        opt.clip = a.real("clip", 10);
         int nb = (ds.train.size() + batch - 1) / batch,
-            ac = a.integer("accumulate", max(1, a.integer("nbs", 64) / batch)),
+            nbs = max(1, a.integer("nbs", 64)),
+            ac = max(1, (int)llround(a.integer("nbs", 64) / float(batch))),
             patience = a.integer("patience", 100), period = a.integer("save_period", -1);
-        require(ac >= 1 && opt.momentum >= 0 && opt.momentum < 1 && opt.clip > 0,
-                "invalid optimizer options");
-        float lr0 = a.real("lr0", opt.kind == "AdamW" || opt.kind == "Adam" ? .001f : .01f),
-              lrf = a.real("lrf", .01f), warm = a.real("warmup_epochs", 3) * nb;
+        // Upstream: accumulate capped at len(train_loader)*epochs; user override still allowed.
+        ac = a.v.contains("accumulate") ? ac : max(1, min(ac, nb * epochs));
+        // Upstream build_optimizer auto rule: MuSGD when iterations>10000, else AdamW with lr_fit.
+        Str optimizer = a.get("optimizer", resume ? state.optimizer : "auto");
+        int iterations = (nb + max(batch, nbs) - 1) / max(batch, nbs) * epochs;
+        if (optimizer == "auto")
+            optimizer = iterations > 10000 ? "MuSGD" : "AdamW";
+        Optimizer opt(g, optimizer, a.flag("ema", true));
+        float mom = a.real("momentum", .937);
+        opt.momentum = mom;
+        opt.decay = a.real("weight_decay", .0005) * batch * ac / nbs; // upstream wd scaling
+        opt.clip = a.real("clip", 10);
+        require(ac >= 1 && mom >= 0 && mom < 1 && opt.clip > 0, "invalid optimizer options");
+        // Upstream: AdamW/Adam get lr_fit=round(0.002*5/(4+nc),6) unless lr0 given; else lr0=.01.
+        float lr0 = a.v.contains("lr0") ? a.real("lr0", .01f)
+                  : opt.kind == "AdamW" || opt.kind == "Adam"
+                      ? roundf(.002f * 5 / (4 + ds.nc) * 1e6f) / 1e6f
+                      : .01f,
+              lrf = a.real("lrf", .01f),
+              // Upstream: warmup capped at min(warmup_epochs, epochs-1) epochs.
+              warm = (int)(min(a.real("warmup_epochs", 3.0), double(epochs - 1))) * nb;
         if (resume) {
             require(state.optimizer == opt.kind, "optimizer mismatch");
             checkpoint::load(file, &g, true);
@@ -228,7 +243,12 @@ struct Trainer {
                     lastPrint = now;
                 }
                 accum++;
-                if (accum == ac || i + 1 == nb) {
+                // Upstream warmup ramps: accumulate 1->ac and momentum warmup_momentum(.8)->mom.
+                float wp = warm > 0 ? min(1.f, float(ep * nb + i + 1) / warm) : 1.f;
+                opt.momentum = .8f + (mom - .8f) * wp;
+                int effAc = max(1, (int)ceil(wp * ac));
+                if (accum == effAc || i + 1 == nb) {
+                    // Local simplification: lr ramp instead of upstream per-group bias_lr ramp.
                     opt.lr = lr * min(1.f, float(ep * nb + i + 1) / max(1.f, warm));
                     float gn = opt.step(accum);
                     accum = 0;

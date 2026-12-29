@@ -80,7 +80,7 @@ struct Optimizer {
                         } else {
                             m[i] = b1 * m[i] + grad;
                             float u = grad + b1 * m[i];
-                            t.x[i] -= rate * (mu ? .5f * dir[i] + .5f * u : u);
+                            t.x[i] -= rate * (mu ? .2f * dir[i] + u : u); // upstream muon=0.2, sgd=1.0
                         }
                         t.g[i] = 0;
                     }

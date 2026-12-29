@@ -170,8 +170,10 @@ struct Metrics {
                 int stride = S / t.w;
                 // Full-image pred mask for this candidate: proto row x coefficients, binarized >0 with NO sigmoid,
                 // matching upstream process_mask's gt_(0.0) (ops.py). Expanded lazily once per candidate (only when a
-                // same-class GT exists) and reused across GTs, so mask IoU is evaluated over the whole proto grid like
-                // upstream mask_iou instead of being gated to the predicted box.
+                // same-class GT exists) and reused across GTs. Upstream mask_iou compares crop_mask(pred) against the
+                // FULL-image GT (ops.py segment/val.py): crop_mask zeros pred pixels outside the predicted box, while
+                // GT masks are never cropped. We reproduce that exactly by gating the intersection to in-box pixels
+                // but keeping the union over the whole proto grid, so out-of-box GT pixels count as false negatives.
                 vector<unsigned char> pm;
                 for (int m = 0; m < int(b.gt.size()); m++) {
                     auto &o = b.gt[m];
@@ -208,9 +210,15 @@ struct Metrics {
                             }
                         }
                         int in = 0, un = 0;
+                        float xl = d.box.x - d.box.w / 2, xr = d.box.x + d.box.w / 2;
+                        float yt = d.box.y - d.box.h / 2, yb = d.box.y + d.box.h / 2;
                         for (int r = 0; r < a.hw(); r++) {
                             bool truth = b.masks[m * a.hw() + r] > 0, pred = pm[r] != 0;
-                            in += truth && pred;
+                            // Intersection only where pred is inside the predicted box (crop_mask on pred);
+                            // union over the full grid so out-of-box GT counts as FN, matching upstream.
+                            float cx = 4 * (r % a.w) + 2, cy = 4 * (r / a.w) + 2;
+                            bool inside = cx >= xl && cx <= xr && cy >= yt && cy <= yb;
+                            in += truth && pred && inside;
                             un += truth || pred;
                         }
                         overlap = float(in) / max(un, 1);

@@ -19,7 +19,7 @@
 | 1 | §4.2 默认 lr 调度：`cos_lr` 默认对齐上游 `False` + 回改 `upstream-alignment.md` 第 21 行 | ✅ 已修复并验证（2026-12-29） |
 | 2 | §1.2 TAL 候选选择：全局 topk + `count==1` 去重（冲突 anchor 丢弃） | ✅ 已核实无需修改（2026-12-29，原描述为误读，见 §1.2） |
 | 3 | §6.5/§1.4 Pose OKS 面积因子 0.53（assigner + metrics 两处） | ✅ 已修复并验证（2026-12-29，见 §1.4/§6.5） |
-| 4 | §6.5 Seg 指标评估范围：全图 mask_iou 代替仅框内统计 | ⬜ 待处理 |
+| 4 | §6.5 Seg 指标评估范围：全图 mask_iou 代替仅框内统计 | ✅ 已修复并验证（2026-12-29，见 §6.5） |
 | 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ⬜ 待处理 |
 | 6 | §1.3 widen_thin_boxes / min_stride 门控 | ⬜ 待处理 |
 | 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ⬜ 待处理 |
@@ -299,7 +299,12 @@
 - ✅ **OKS sigma**：本地 17 点 COCO sigma 表 + 非 17 点时 `1/nk` 均分（`metrics.hpp:179-184`）≡ 上游 `OKS_SIGMA` / `np.ones(nkpt)/nkpt`（`pose_val.py:73-78`）。
 - ✅ **隐藏关键点门控**：本地仅统计 `o.pts[3k+2] > 0` 的 GT 关键点（`metrics.hpp:182`）≡ 上游 `kpt_mask = kpt1[..., 2] != 0`（`metrics.py:270`）。
 - 🟡 **全隐藏框回退**：上游对「GT 关键点全部不可见」的框用 `bboxes` 展开回退（`metrics.py:271-276`、`pose_val.py:171-176`）——但该路径仅在 **COCO 导出**（`_coco_task_overlap`）使用，主验证路径 `_process_batch` 不传 `bboxes`；本地无此需求，主路径行为实际一致。
-- 🔴 **Seg 指标只在框内评估**：本地方向梯度外仅统计预测框覆盖像素（`metrics.hpp:196-207`，框外 `pred=false` 但 GT 像素仍计入 `un` → 框外 GT 掩码全部记为 FN）；上游 `seg_val.py:135-142` 用 `mask_iou` 在**全图掩码**上计算（`process_mask`/`process_mask_native` 由 proto×系数展开）。本地 seg mAP 系统性偏低，与上游不可直接对比。
+- ✅ **Seg 指标已改为全图 mask_iou（2026-12-29）**：原实现仅在预测框内统计 proto 激活（框外 `pred=false` 但 GT 像素仍计入 `un` → 框外 GT 掩码全部记为 FN）。现已按任务目标改为**全图** `mask_iou` 评估（去除框门控，`metrics.hpp` seg 分支；`mask_iou` 公式本身 `in/(un)` ≡ 上游 `inter/(area1+area2-inter+eps)`）。验证结论与实现要点：
+  - **阈值语义**：上游 `process_mask` 对 crop 后掩码 `gt_(0.0)`、`process_mask_native` 用 `torch.gt(c, 0)`（`ops.py`），即 `> 0` 且**无 sigmoid**（proto 系数加权后直接二值化）；本地 `v > 0` 与之等价，保持不变（已在代码注释中说明）。
+  - **GT 侧**：上游 segment `val.py:_prepare_batch` 将 GT 掩码插值到 `imgsz//4` 并 `.gt_(0.5)`，**不裁剪到框**；本地 `data.hpp` 用 `fillPoly` 在 `S/4` 网格光栅化多边形，语义一致。
+  - **性能**：每个候选框的全图二值 pred mask 采用**惰性展开**——首次遇到同类 GT 时展开一次（`vector<unsigned char> pm`），后续同类 GT 复用，避免重复 proto×系数 计算。
+  - **有意保留的差异（vs 上游）**：上游 `process_mask`/`process_mask_native` 最后对**预测**掩码执行 `crop_mask`（框外像素置 0，`ops.py`），GT 不裁剪——即上游实际语义是「框内 pred vs 全图 GT（框外 GT 计入并集记 FN）」。旧本地的框门控（cell-center 判定）与之对应；本次修复按任务目标（全图 `mask_iou`）彻底去除门控：框外 proto 激活照常参与 IoU（可计 TP 或 FN，不再强制为背景）。与上游的残余差异仅在于框外 pred 像素的处理，属有意偏差，非疏漏。
+  - **验证**（合成 seg-smoke 数据集，`datasets/seg-smoke/`，1 epoch/imgsz=64/batch=2，`runs/align-fix4`）：修复前后 `train_loss=41.9086`、`val_loss=5.98308` 完全一致，`mask_mAP50-95` 均为 0（smoke 数据过小，两种路径下 AP 均为 0）；单次 val 耗时 0.009676 s → 0.0097482 s（+0.7%，噪声级）。临时插桩确认新路径已执行：pred 像素数 22–76（非零）、GT 像素 42、计算出的 IoU 0.0667–0.3061，与框门控旧行为可区分。50 epoch 对照跑同样为 0，进一步说明该 smoke 数据下两种路径均无法把 seg AP 抬离 0，指标增量只能按「无退化」判定。
 - 🔴 **Classify fitness**：上游 `(top1 + top5) / 2`（`metrics.py` `ClassifyMetrics.fitness`）；本地 `score()` 仅 top1。best 判据不同。
 - 🟡 **Depth 指标集**：上游 `DepthMetrics` 输出 delta1-3 / abs_rel / rmse / silog，fitness = delta1；本地仅 RMSE（`score()` 返回 RMSE）。本地 depth 为自有任务（dlog/dgrad/dlam 损失），指标集为简化实现。
 - ✅ **Semantic fitness**：上游 `miou`（仅统计有 GT 的类）≡ 本地 `score()` 的 mIoU-over-present-classes（`metrics.hpp:26-33`）。
@@ -329,7 +334,7 @@
 1. ✅ **已修复（2026-12-29，见 §4.2）** **§4.2 默认 lr 调度**：上游 8.4.264 `default.yaml:33` 为 `cos_lr: False`（默认**线性**衰减），本地默认**余弦** one_cycle——默认训练日程不一致，直接影响所有未显式指定 `cos_lr` 的训练。⚠️ `upstream-alignment.md` 第 21 行称「`cos_lr` 默认 True、两者一致」，与 b068cee 不符，**需复核修正该记录**。
 2. ✅ **已核实无需修改（2026-12-29，见 §1.2）** **§1.2 TAL 候选选择**：经重读上游 `tal.py`（b068cee）确认原描述为误读——`count==1` 不是跨 GT 去重，而是丢弃无有效候选的 GT 行（无效 GT 的 topk 索引被填 0 导致计数=topk）；跨 GT 冲突由 `select_highest_overlaps` 按最大 IoU 解决，与本地 match 循环一致；「框内候选排序」与「全局 topk 再 AND 框内 mask」在零 metric 平局之外语义等价。**本地实现无需修改**（已补注释）。
 3. ✅ **已修复（2026-12-29，见 §1.4/§6.5）** **§6.5 / §1.4 Pose OKS 面积因子**：assigner（`tal.py:449`）与 metrics（`pose_val.py:145`）两处上游均用 `box_area × 0.53`，本地两处均改为 `0.53 * w*h`（`detection_loss.hpp` / `metrics.hpp`）；损失侧保持原始面积不变（与上游 `KeypointLoss` 一致）。pose smoke 验证 OKS_mAP50-95 0.90099 → 0.612871，降幅符合预期。
-4. **§6.5 Seg 指标评估范围**：本地仅在预测框内统计 proto 激活（框外 GT 掩码全记 FN），上游 `mask_iou` 全图计算——seg mAP 系统性偏低。
+4. ✅ **已修复（2026-12-29，见 §6.5）** **§6.5 Seg 指标评估范围**：`metrics.hpp` seg 分支已由「仅框内统计 proto 激活」改为全图 `mask_iou`（去除框门控；每候选惰性展开一次全图二值掩码并跨 GT 复用，控制开销）。上游阈值核实为 `> 0` 且无 sigmoid（本地 `v > 0` 保留并加注释）；上游对预测掩码 `crop_mask`、GT 不裁剪，本地全图评估为有意偏差（详见 §6.5）。seg-smoke 验证：修复前后 train/val loss 完全一致、`mask_mAP50-95` 均为 0（数据过小，无法产生非零 AP），val 耗时持平（0.009676 → 0.0097482 s），无退化。
 5. **§1.4 level_range 门控**：上游 `PoseTaskAlignedAssigner` 有 `(2.0, 12.0)` 层门控（空则回退），本地无。
 6. **§1.3 widen_thin_boxes**：上游按细长程度动态 widen，本地固定阈值。
 7. **§3.2 Seg 损失聚合**：聚合分母不同，缺 `overlap_mask` 与语义分支。

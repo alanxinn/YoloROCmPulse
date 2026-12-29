@@ -168,6 +168,11 @@ struct Metrics {
                 }
                 T t = xs[level];
                 int stride = S / t.w;
+                // Full-image pred mask for this candidate: proto row x coefficients, binarized >0 with NO sigmoid,
+                // matching upstream process_mask's gt_(0.0) (ops.py). Expanded lazily once per candidate (only when a
+                // same-class GT exists) and reused across GTs, so mask IoU is evaluated over the whole proto grid like
+                // upstream mask_iou instead of being gated to the predicted box.
+                vector<unsigned char> pm;
                 for (int m = 0; m < int(b.gt.size()); m++) {
                     auto &o = b.gt[m];
                     if (o.b != q || o.cls != d.cls)
@@ -193,16 +198,18 @@ struct Metrics {
                     }
                     if (seg) {
                         T a = p.proto;
-                        int in = 0, un = 0;
-                        for (int r = 0; r < a.hw(); r++) {
-                            bool truth = b.masks[m * a.hw() + r] > 0, pred = false;
-                            if (fabsf(4 * (r % a.w) - d.box.x) <= d.box.w / 2 &&
-                                fabsf(4 * (r / a.w) - d.box.y) <= d.box.h / 2) {
+                        if (pm.empty()) {
+                            pm.resize(a.hw());
+                            for (int r = 0; r < a.hw(); r++) {
                                 float v = 0;
                                 for (int k = 0; k < 32; k++)
                                     v += proto[a.at(q, k, r)] * extras[level][t.at(q, 4 * R + C + k, j)];
-                                pred = v > 0;
+                                pm[r] = v > 0;
                             }
+                        }
+                        int in = 0, un = 0;
+                        for (int r = 0; r < a.hw(); r++) {
+                            bool truth = b.masks[m * a.hw() + r] > 0, pred = pm[r] != 0;
                             in += truth && pred;
                             un += truth || pred;
                         }

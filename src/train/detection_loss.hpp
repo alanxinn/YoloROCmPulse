@@ -13,6 +13,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
     auto cand = g.tmp.alloc(max(1, M * candidates), true),
          overlaps = g.tmp.alloc(max(1, M * candidates), true);
     float *ids = g.tmp.alloc(max(1, M * K), true), *scores = g.tmp.alloc(max(1, M * K), true);
+    float *quality = g.tmp.alloc(max(1, M * K), true);
     // Pose level_range gate: finest/coarsest pyramid strides taken from the grid (upstream compares the anchor
     // stride to s.min()/s.max() over all levels rather than hardcoding 8/32). Integer division matches the
     // kernel's stride = S / t.w exactly.
@@ -28,6 +29,10 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
             const Object &o = gt[m];
             float top[30] = {}, ov[30] = {};
             int ind[30] = {};
+            // Keep zero box-IoU candidates for mask reranking. Negative entries are unused slots.
+            if (maskRank)
+                for (int k = 0; k < candidates; k++)
+                    top[k] = -1;
             float side = pose && R == 1 ? sqrtf(o.w * o.h) : 0;
             // Upstream widen_thin_boxes: promote the finest stride to a coarser level when the box is long
             // relative to the DFL reach (a coarse level must not more than double a thin box, else all of its
@@ -71,7 +76,8 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 float stride = S / t.w, ax = (p % t.w + .5f) * stride, ay = (p / t.w + .5f) * stride;
                 float dx = ax - o.x, dy = ay - o.y, u = cosf(o.angle) * dx + sinf(o.angle) * dy,
                       v = cosf(o.angle) * dy - sinf(o.angle) * dx;
-                if (fabsf(u) >= .5f * ww || fabsf(v) >= .5f * hh)
+                if (rot ? (fabsf(u) > .5f * ww || fabsf(v) > .5f * hh)
+                        : (fabsf(u) >= .5f * ww || fabsf(v) >= .5f * hh))
                     continue;
                 if (minStride > 0 && stride < minStride)
                     continue;
@@ -103,11 +109,8 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 }
                 float prob = sig(t.x[t.at(o.b, 4 * R + o.cls, p)]),
                       metric = sqrtf(prob) * sq(overlap * overlap * overlap);
-            // Upstream takes the topk of the full metric row then ANDs with the in-box mask, but out-of-box
-            // metrics are 0 and eps keeps zero-metric pairs selectable, so a strict in-box filter can only
-            // differ on ties (both are measure-zero in practice).
-            if (metric <= top[candidates - 1])
-                continue;
+                if (metric <= top[candidates - 1])
+                    continue;
                 int l = candidates - 1;
                 while (l > 0 && metric > top[l - 1]) {
                     top[l] = top[l - 1];
@@ -122,7 +125,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
             if (maskRank) {
                 for (int k = 0; k < candidates; k++) {
                     int idx = m * candidates + k;
-                    cand[idx] = ind[k];
+                    cand[idx] = top[k] >= 0 ? ind[k] : -1;
                     overlaps[idx] = ov[k];
                 }
                 return;
@@ -132,6 +135,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 best = fmaxf(best, ov[k]);
             for (int k = 0; k < K; k++) {
                 ids[m * K + k] = ind[k];
+                quality[m * K + k] = ov[k];
                 scores[m * K + k] = top[k] * best / (top[0] + 1e-9f);
             }
         });
@@ -142,24 +146,22 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
         run(
             M * candidates * H, GPU_LAMBDA(int i) {
                 int l = i / H, p = i % H, m = l / candidates, j = cand[l];
-                if (overlaps[l] <= 0)
+                if (j < 0)
                     return;
-                auto &o = gt[m];
-                int b = o.b;
-                // Upstream crop_mask boundary (utils/ops.py): keep mask pixels with col >= x1m && col < x2m
-                // (strict far edge), box in mask coords, original (un-widened) GT box.
-                int col = p % proto.w, row = p / proto.w;
-                float x1m = (o.x - o.w * .5f) * proto.w / S, x2m = (o.x + o.w * .5f) * proto.w / S,
-                      y1m = (o.y - o.h * .5f) * proto.h / S, y2m = (o.y + o.h * .5f) * proto.h / S;
-                if (col < x1m || col >= x2m || row < y1m || row >= y2m)
-                    return;
-                auto t = grid.loc(j);
+                int b = gt[m].b;
+                // Match validation: binary prediction cropped to its own box, full GT in the union.
+                bool inside = inMaskBox(boxes[b * A + j], p, proto.w, proto.h, S);
+                bool truth = owner ? owner[b * H + p] == m + 1 : masks[m * H + p] > 0;
                 float logit = 0;
-                for (int k = 0; k < 32; k++)
-                    logit += t.x[t.at(b, 4 * R + C + k, j)] * proto.x[proto.at(b, k, p)];
-                float truth = owner ? float(owner[b * H + p] == m + 1) : masks[m * H + p], v = sig(logit);
-                gpu::addAtomic(mi + 2 * l, v * truth);
-                gpu::addAtomic(mi + 2 * l + 1, v + truth - v * truth);
+                if (inside) {
+                    auto t = grid.loc(j);
+                    for (int k = 0; k < 32; k++)
+                        logit += t.x[t.at(b, 4 * R + C + k, j)] * proto.x[proto.at(b, k, p)];
+                }
+                if (truth && logit > 0)
+                    gpu::addAtomic(mi + 2 * l, 1.f);
+                if (truth || logit > 0)
+                    gpu::addAtomic(mi + 2 * l + 1, 1.f);
             });
         run(
             M, GPU_LAMBDA(int m) {
@@ -167,7 +169,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 int ind[10] = {};
                 for (int k = 0; k < candidates; k++) {
                     int l = m * candidates + k, j = cand[l];
-                    if (overlaps[l] <= 0)
+                    if (j < 0)
                         continue;
                     float overlap = .5f * (overlaps[l] + mi[2 * l] / fmaxf(mi[2 * l + 1], 1e-6f));
                     int p = j;
@@ -192,6 +194,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                     highest = fmaxf(highest, ov[k]);
                 for (int k = 0; k < K; k++) {
                     ids[m * K + k] = ind[k];
+                    quality[m * K + k] = ov[k];
                     scores[m * K + k] = top[k] * highest / (top[0] + 1e-9f);
                 }
             });
@@ -205,14 +208,10 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 if (gt[m].b == b)
                     for (int k = 0; k < K; k++) {
                         int q = m * K + k;
-                        if (int(ids[q]) == j && scores[q] > 0) {
-                            Box a = boxes[i], z = boxOf(gt[m]);
-                            float f = rot ? probiou(a, z) : iou(a, z, true);
-                            if ((pose && R == 1 ? scores[q] : f) > hi) {
-                                hi = pose && R == 1 ? scores[q] : f;
-                                ix = m;
-                                val = scores[q];
-                            }
+                        if (int(ids[q]) == j && scores[q] > 0 && quality[q] > hi) {
+                            hi = quality[q];
+                            ix = m;
+                            val = scores[q];
                         }
                     }
             match[i] = ix;
@@ -334,12 +333,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 // local labels permit zero-area boxes (data.hpp require(o.w >= 0 ...)), so contribute 0 instead.
                 if (scores[l] <= 0 || match[b * A + j] != m || o.w * o.h <= 0)
                     return;
-                // Upstream crop_mask boundary (utils/ops.py): keep mask pixels with col >= x1m && col < x2m
-                // (strict far edge), box in mask coords, original (un-widened) GT box.
-                int col = p % proto.w, row = p / proto.w;
-                float x1m = (o.x - o.w * .5f) * proto.w / S, x2m = (o.x + o.w * .5f) * proto.w / S,
-                      y1m = (o.y - o.h * .5f) * proto.h / S, y2m = (o.y + o.h * .5f) * proto.h / S;
-                if (col < x1m || col >= x2m || row < y1m || row >= y2m)
+                if (!inMaskBox(boxOf(o), p, proto.w, proto.h, S))
                     return;
                 T t = grid.loc(j);
                 float v = 0;

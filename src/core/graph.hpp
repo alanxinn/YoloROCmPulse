@@ -262,12 +262,12 @@ struct Graph {
              m = param(name + ".running_mean", {C}, 0, false),
              v = param(name + ".running_var", {C}, 1, false);
         float *stats = tmp.alloc(2 * C);
-        bool training = train;
+        bool training = train && !params.at(name + ".weight").frozen;
         auto fn = GPU_LAMBDA(int c, bool rev) {
             GPU_SHARED float s[256], ss[256];
             int t = gpu::lane();
             float a = 0, d = 0;
-            if (training)
+            if (training || rev)
                 for (int j = t; j < M; j += 256) {
                     int i = (j / N * C + c) * N + j % N;
                     float f = x.x[i];
@@ -299,8 +299,10 @@ struct Graph {
                   inv = rev ? stats[C + c] : gpu::reciprocalSqrt(var + .001f);
             if (t == 0) {
                 if (rev) {
-                    b.g[c] += s[0];
-                    g.g[c] += ss[0];
+                    if (training) {
+                        b.g[c] += s[0];
+                        g.g[c] += ss[0];
+                    }
                 } else {
                     stats[c] = mean;
                     stats[C + c] = inv;
@@ -314,7 +316,7 @@ struct Graph {
                 int i = (j / N * C + c) * N + j % N;
                 float z = (x.x[i] - mean) * inv;
                 if (rev)
-                    x.g[i] += g.x[c] * inv * (y.g[i] - (s[0] + z * ss[0]) / M);
+                    x.g[i] += g.x[c] * inv * (training ? y.g[i] - (s[0] + z * ss[0]) / M : y.g[i]);
                 else {
                     float u = z * g.x[c] + b.x[c];
                     y.x[i] = act ? u / (1 + expf(-u)) : u;

@@ -2,7 +2,7 @@
 
 - **对照基准**：`ultralytics` 官方仓库 commit `b068cee`（版本 8.4.264），与 `reports/upstream-alignment.md` 保持一致。
 - **本地代码**：`src/train/{engine,loss,detection_loss,dense_losses,geometry,metrics,optim,rle,similarity}.hpp`、`src/data/data.hpp`、`src/model/*`。
-- **上游导出**：`git show b068cee:<path>` 导出到临时目录逐文件比对，不改动 `E:\gitproject\ultralytics` 工作区。
+- 本次复核直接读取上游提交的源码。文中冒烟测试及 ctest 结果来自此前记录，未覆盖本次静态复核后的修改。
 - **分类约定**：
   - ✅ **已对齐**：数值与行为一致（含等价实现）。
   - 🟡 **有意差异**：为 GPU/单文件实现或性能做的等价替换，行为一致或差异可忽略。
@@ -12,20 +12,20 @@
 
 ---
 
-## 修复进度（主会话分发，一项一个新会话，2026-12-29 启动）
+## 修复进度与复核范围
 
-| # | 任务（对应 §7 优先修复建议） | 状态 |
+| # | 复核项目 | 状态 |
 | --- | --- | --- |
-| 1 | §4.2 默认 lr 调度：`cos_lr` 默认对齐上游 `False` + 回改 `upstream-alignment.md` 第 21 行 | ✅ 已修复并验证（2026-12-29） |
-| 2 | §1.2 TAL 候选选择：全局 topk + `count==1` 去重（冲突 anchor 丢弃） | ✅ 已核实无需修改（2026-12-29，原描述为误读，见 §1.2） |
+| 1 | §4.2 默认 lr 调度：`cos_lr` 默认对齐上游 `False` + 修正调度记录 | ✅ 已修复并验证（2026-12-29） |
+| 2 | §1.2 TAL 候选选择与冲突 | 🟡 保留框内排序，按任务重叠度消解冲突，E2E 两阶段筛选仍有差异 |
 | 3 | §6.5/§1.4 Pose OKS 面积因子 0.53（assigner + metrics 两处） | ✅ 已修复并验证（2026-12-29，见 §1.4/§6.5） |
-| 4 | §6.5 Seg 指标评估范围：全图 mask_iou 代替仅框内统计 | ✅ 已核实为误读并回改为精确对齐上游（2026-12-29，见 §6.5） |
+| 4 | §6.5 分割指标 | ✅ 已修正预测掩码裁剪和并集计算，静态复核 |
 | 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ✅ 已修复并验证（2026-12-29，见 §1.4） |
 | 6 | §1.3 widen_thin_boxes / min_stride 门控 | ✅ 已修复并验证（2026-12-29，见 §1.3） |
-| 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ✅ 已修复并验证（2026-12-29，见 §3.2） |
-| 8 | §5.4 增强缺失：RandomPerspective（translate/scale）、CutMix、CopyPaste、flipud、bgr | ✅ 已修复并验证（2026-12-29，见 §5.4；CutMix/CopyPaste 为有意偏差） |
-| 9 | §6.5 Classify fitness `(top1+top5)/2` | ✅ 已修复并验证（2026-12-29，见 §6.5） |
-| 10 | §4.7 freeze 列表/模块名语法 + §4.8 robustness（NaN 重试 / OOM 减半 / final_eval） | ✅ 已修复并验证（2026-12-29，见 §4.7/§4.8；OOM 减半与 final_eval 为有意偏差） |
+| 7 | §3.2 分割损失 | 🟡 已修正裁剪、面积归一化和重叠标签，辅助语义损失仍有差异 |
+| 8 | §5.4 数据增强 | 🟡 已修正旋转、标签同步和边界处理，保留独立象限变换 |
+| 9 | §6.5 Classify fitness `(top1+top5)/2` | ✅ 已核对计算公式，见 §6.5 |
+| 10 | §4.7 冻结与 §4.8 数值异常恢复 | 🟡 已修正冻结和重试，未实现 OOM 自动减半及 final_eval |
 
 状态标记：⬜ 待处理 / 🔧 进行中 / ✅ 已修复并验证 / ⚠️ 部分完成（见备注）。
 
@@ -47,18 +47,16 @@
 
 ### 1.2 候选选择与去重
 
-- ✅ **全局 topk vs 插入排序 top-K（2026-12-29 核实：原 🔴 描述为误读，本地实现与上游语义一致，无需修改）**
+- 🟡 **候选与冲突处理**
   - 重读上游 `tal.py`（b068cee）后确认：`select_topk_candidates`（tal.py:264-289）中 `count_tensor = torch.zeros(metrics.shape)`，形状 `(b, n_max_obj, h*w)`，`scatter_add_(-1, topk_idxs, ...)` 沿**每个 GT 自己的 topk 列表内部**累加。由于 `torch.topk` 返回互不重复的索引，每个 `(b, gt)` 切片的计数只可能是 0 或 1——这**不是跨 GT 去重**。其真实作用是：`get_pos_mask`（tal.py:213）传入 `topk_mask=mask_gt.expand(-1,-1,topk)`，无效 GT 的 `topk_idxs` 被 `masked_fill_(~topk_mask, 0)` 全部填成索引 0，使索引 0 的计数等于 topk（>1），从而 `count_tensor.eq_(1)` 把整个无效 GT 行清零（配合 tal.py:280-281 的 eps 判空逻辑，效果等价于丢弃无有效候选的 GT）。
-  - 跨 GT 冲突（一个 anchor 被多个 GT 选中）由 `select_highest_overlaps`（tal.py:384-415）单独解决：每 anchor 只保留一个正样本，冲突时按 `overlaps.max(1)`（最大 IoU）决出胜者——这正是本地 `match` 循环（`detection_loss.hpp:140-165`）的行为（pose 分支按 score 决胜，对应上游 pose 用 OKS 作 overlap 进入同一机制）。
-  - 唯一的实现差异：上游对整行 `align_metric` 取全局 topk 后再 `mask_topk.mul_(mask_in_gts)`（tal.py:279、215），本地只对框内候选排序取前 K。但 `get_box_metrics`（tal.py:243-245）把 align_metric scatter 进全零张量，**框外候选的 metric 恒为 0**；且 Seg 分支显式 `+ self.eps` 保证零 metric 对也可入选（tal.py:475）。因此两种做法只在「框内候选不足 K 个、且框外存在零 metric 占位」的平局场景下有差异——上游会用零 metric 的框外 anchor 占满 topk（随后被 `mask_in_gts` 相乘清零，等效于不选），与本地「只从框内选」结果相同。✅ 语义等价。
+  - 本地在选中同一 anchor 的 GT 中按任务重叠度择优。Pose 使用可见点 OKS，Seg 使用框与掩码 IoU 均值，OBB 使用 ProbIoU。上游冲突时在整个 GT 维度取最大值，候选集合可能不同。
+  - 本地仅排序框内候选。上游整行 topk 后再应用框内条件。零分和并列项的选择可能不同。
   - one2one 分支（上游 `E2EDetectLoss` tal_topk=1 / `E2ELoss` tal_topk=7+topk2=1，loss.py:1151-1177）：本地 `K = one ? 1 : 10` 已覆盖 `tal_topk=1` 情形（topk2 机制本地未实现，属 §1.2 之外的 E2E 调度差异，不在本任务范围）。
-  - pose/seg/obb 分支：上游 `PoseTaskAlignedAssigner` / `SegTaskAlignedAssigner` / `RotatedTaskAlignedAssigner`（tal.py:418、455、515）均继承 `TaskAlignedAssigner` 并复用同一个 `get_pos_mask`/`select_topk_candidates`，冲突解决同样是 `select_highest_overlaps`；本地各分支共用同一候选循环与 match 循环，结论与检测一致。
-  - 已在 `detection_loss.hpp` 候选循环处补充注释说明「框内过滤 vs 全局 topk+AND mask 等价」的原因（仅注释，无行为变更）。
 
 - 🟡 **对齐分数归一化**
   - 上游：`align *= pos_overlaps / (pos_align + eps)` 然后 `amax(-2)`（按 GT 维度取最大）。
   - 本地：`top[k] * best / (top[0] + 1e-9f)`。
-  - 两者数学上等价（都是 `align * IoU / max(align)` 的归一化），仅实现方式不同。✅
+  - 上游先解决冲突再归一化，本地在冲突前计算分数。若最高分候选输掉冲突，剩余候选的权重可能不同。
 
 ### 1.3 细粒度 stride 选择（widen_thin_boxes / min_stride）
 
@@ -83,8 +81,7 @@
 
 - 🟡 **mask IoU 候选数**
   - 上游 `SegTaskAlignedAssigner`：仅对每个 GT 的 `min(3*topk, anchors)` 个最佳 box-metric 对计算 mask IoU；overlap = `(iou + miou)/2`。
-  - 本地：`candidates = 21/30`，`.5*(overlaps + miou)`。
-  - 公式一致；候选数不同（上游 `3*topk=30`，本地 21 或 30），差异较小。✅/🟡
+  - 本地 one2many / one2one 分别预选 30 / 21 项，用预测框裁剪二值预测，与完整的实例归属掩码计算 IoU。最终筛选仍有 §1.2 所列差异。
 
 ### 1.6 OBB 角度处理
 
@@ -114,7 +111,7 @@
 
 ### 2.4 `return loss * batch_size`
 
-- ✅ **已对齐（历史行为）**：上游 `v8DetectionLoss` 返回 `loss * batch_size`（长期存在的行为）；本地在 engine 侧用 `report.value * b.n` 补偿。记录为对齐，非 bug。
+- 🟡 本地的 `report.value * b.n` 只用于按样本统计日志。反向传播的损失尺度差异见 §4.4。
 
 ### 2.5 E2E / one2one 增益调度
 
@@ -137,9 +134,9 @@
 - ✅ **seg 损失聚合、crop_mask 边界、marea 归一化与 overlap_mask 已修复（2026-12-29）**
   - **聚合等价性**：上游 `v8SegmentationLoss.calculate_segmentation_loss`（`loss.py`，b068cee）：pred_mask = coef@proto → BCE(logits, none) → `crop_mask(pred_mask, mxyxy)` → `.mean(dim=(1,2)) / marea`（marea = 归一化框面积 `(w/imgsz)*(h/imgsz)`，**无 clamp**）→ 对正样本 anchor 求和 → `/ fg_mask.sum()`，再 `loss[1] *= hyp.box`（7.5）。每 anchor 损失 = `box_gain * Σ_框内BCE / (H_mask·W_mask) / marea / npos`；代入 `marea = w·h/S²`、`H_mask·W_mask = (S/4)²` 得 `= box_gain · (S²/H_mask) · Σ BCE / (w·h·npos)`，而 `S²/H_mask = 16`，与本地形式完全一致。本地（`detection_loss.hpp` seg 分支）已改为 `f = gain * float(S)*S / H / (o.w*o.h * fmaxf(sum[1],1))`：分子以 `S²/H` 写出（stride-4 proto 下恒等于 16，精确且不再硬编码），旧 `max(w*h, 16)` clamp 按上游移除。
   - **退化框保护**（唯一有意的数值偏差）：本地表标注允许零面积框（`data.hpp` `require(o.w >= 0 ...)`），上游 marea=0 会除出 inf/NaN；本地 `o.w*o.h <= 0` 时直接贡献 0。
-  - **crop_mask 边界**：上游 `crop_mask`（`ops.py`）保留 `col >= x1m && col < x2m`、`row >= y1m && row < y2m` 的 mask 像素（远边严格 `<`），`mxyxy = box_px/imgsz * mask_dims`，用**原始（未加宽）GT 框**（Task 6 的 widen 仅作用于 assigner）。旧本地门控 `|4·col − o.x| <= o.w/2` 会保留 `4·col == x2` 的像素（远边 `<=`），且硬编码 scale 4；两处（seg 损失与 maskRank 打分，`detection_loss.hpp`）均已改为 mask 索引空间严格比较 `col < x1m || col >= x2m || row < y1m || row >= y2m`，边界由 `proto.w/S`、`proto.h/S` 换算。maskRank 路径对 yolo11n-seg（R=16）不激活，仅为一致性同步修改。
+  - **裁剪边界**。损失按原始 GT 框裁剪。分配和验证按预测框裁剪，三处共用 `inMaskBox`，在掩码网格上保留左上边界、排除右下边界。
   - **overlap_mask（上游默认 True，`cfg/default.yaml`）：已实现**。上游 `polygons2masks_overlap`（`data/utils.py`）：area = 栅格化 mask 的像素数（`cv2.countNonZero`），按 area 降序填充（小实例后写入、覆盖大实例 → 像素 owner = 覆盖它的最小面积实例），且 instances 按同一排序重排使 mask 值 `i+1` = 排序后位置。本地：`data.hpp batch()` 在 mosaic/mixup 合并**之后**为每个输出图像构建 `owner` 缓冲（n×(S/4)²，值 = 全局 GT 索引 + 1）：取该图全部对象、以其 mask 行栅格化像素数为 area、`stable_sort` 降序后依次填充（与上游合并后由 Format 统一建 overlap mask 的时机一致；area 并列时上游 argsort 顺序不定，本地用稳定序）。损失侧（seg 分支与 maskRank 打分）改用 `truth = (owner[b*H+p] == m+1)`；per-object 二值 mask 保留不变（metrics 依赖，见 §6.5）。栅格化差异说明：上游全分辨率 fillPoly 后 resize 降采样，本地直接以 S/4 分辨率 fillPoly（既有差异，非本次引入）；owner 基于本地栅格结果构建，与本地 mask 自洽。
-  - **sem_loss / DDP 零和 hack：N/A**。上游该分支仅当模型输出语义头（proto 为 tuple）时激活（BCEDiceLoss(0.5,0.5)，gain hyp.box）；`loss[1].add_((proto*0).sum()+...)` 是 DDP 未用梯度 hack。本地实例 seg 模型的 proto 无语义头，无对应场景；`dense_losses.hpp` 的 dense/semantic 分支为自研独立特性（§3.4），不在本对齐范围。
+  - 🟡 **辅助语义分支**。本地 E2E 分割头含 `proto.semseg`，使用像素归属生成类别目标并计算 BCE。上游使用 BCE 与 Dice 的加权和并应用 box 增益，损失仍有差异。
   - **验证**：seg smoke（imgsz=64，1 epoch，batch=2）train_loss 41.9086 → 38.4661，val_loss 5.98308 → 5.49828，无 NaN。变化符合预期：smoke GT 框（24×20 px，x∈[11,35]，y∈[8,28]）旧门控保留 mask 行 2..7，上游语义（远边严格 `<`，y2m=7）去掉第 7 行 → 框内像素 36→30，seg 损失相应下降；marea clamp（area=480>16）本就不活跃。单对象数据集上 owner ≡ per-object 二值 mask：临时置 owner=nullptr（回退 masks 路径）重跑得逐位一致结果（38.4661/5.49828）。pose smoke（12.9622/11.8483）与修复前逐位一致，共享代码无回归；ctest 通过。
 
 ### 3.3 OBB
@@ -147,9 +144,9 @@
 - 🟡 **微小旋转框过滤**：上游 `v8OBBLoss` 过滤 `rw >= 2 && rh >= 2`（像素）的目标；本地无等价过滤。
 - 🟡 **DFL 目标 π/2 折叠缺失**：见 §1.6（上游按预测角度折叠目标 w/h 与 angle，本地未折叠；角度损失与 probiou 本身 π/2 周期，影响有限）。
 
-### 3.4 上游独有、本地无对应的损失
+### 3.4 损失实现范围
 
-上游 8.4.264 存在但本地无对应实现：`VarifocalLoss`、`FocalLoss`、`SegmentLoss26`、`PoseLoss26`（RLE/flow 模型）、`E2EDetectLoss`/`TVPDetectLoss`、`DepthLoss26`、`SemanticSegmentationLoss`、`MultiChannelDiceLoss`/`BCEDiceLoss`。
+本地按任务组合损失，未逐一复刻上游损失类。姿态 RLE、分割辅助头和深度任务在本地均有实现，具体差异见各节。
 （本地 `dense_losses.hpp` 的 dense/semantic/depth 分支为自研，非上游移植。）
 
 ---
@@ -162,19 +159,19 @@
 
 - auto 规则：`iterations = ceil(n/max(batch,nbs))*epochs`，`>10000` → MuSGD（lr0=.01, momentum=.9），否则 AdamW + `lr_fit=round(0.002*5/(4+nc),6)`（`trainer.py:334-347,1211+`；`engine.hpp:142-146,164-168`）。✅
 - MuSGD head boost ×3（cv3/one2one_cv3/proto，`engine.hpp:148-156`）、muon 适用 ndim∈{2,4}、混合比 0.2/1.0（`optim.hpp:70,84`）。✅
-- wd 缩放 `*= batch*accumulate/nbs`（`trainer.py:330`；`engine.hpp:161`）。✅ accumulate 上限 `nb*epochs`（`engine.hpp:140`）。✅
+- 按截断前的名义累积步数计算 `wd *= batch * accumulate / nbs`。自动累积上限为 `nb * epochs`，显式指定的 `accumulate` 优先。
 - momentum：auto 强制 0.9，显式默认 0.937（`default.yaml:98`；`engine.hpp:157-159`）。✅
 
 ### 4.2 lr 调度
 
-- ✅ **默认 lr 调度（2026-12-29 已修复）**：上游 `default.yaml:33` 为 `cos_lr: False`，即上游 8.4.264 **默认线性衰减**（`trainer.py` `_setup_scheduler`：`max(1-x/epochs,0)*(1-lrf)+lrf`）。本地原默认 `cos_lr=True`（余弦 one_cycle），与上游默认不符；`upstream-alignment.md` 第 21 行的「一致」记录亦有误。**修复**：`engine.hpp` 中 `cos_lr` 默认改为 **False**（对齐上游），线性路径分母由 `epochs-1` 对齐为 `epochs`（`max(1-ep/epochs,0)`，与上游同式，终点略高于 `lr0*lrf`）；余弦路径与 `loss.ratio` 不受影响。冒烟验证（`runs/align-fix1/train`，1 epoch 不传 `cos_lr`）训练+验证正常。余弦路径复核：公式形状与上游 `one_cycle` 一致（`lrf+(1-lrf)*0.5*(1+cos(π·phase))`），残留微小差异为本地相位分母 `epochs-1`（终点恰达 `lrf`）vs 上游 `epochs`（终点略高于 `lrf`），量级与原线性路径差异相同（微小），未在本次修改范围内改动。
+- ✅ 默认线性衰减，显式 `cos_lr=True` 启用余弦调度。两条学习率路径均以 `ep / epochs` 为进度，E2E 分支权重仍用 `ep / max(epochs - 1, 1)`。
 - 🟡 上游 `cos_lr=True` 时经 `LambdaLR` 每 epoch step；本地每 epoch 直接计算。等价。
 
 ### 4.3 warmup
 
 上游（`trainer.py:527-543`，`nw=round(min(warmup_epochs,epochs-1)*nb)`，`trainer.py:282-285`）：warmup 期内 accumulate `1→acc0`（interp+round）、**bias 参数组** lr 从 `warmup_bias_lr`(0.1) 降到目标、其余组从 0 升到目标（`default.yaml:102`）、momentum 从 `warmup_momentum`(0.8) 升到目标（`default.yaml:101`）。
 
-本地（`engine.hpp:259-265`）：`wp=min(1, iters/warm)`；momentum `.8→mom` ✅；`effAc=ceil(wp*ac)`（上游 round，±1 窗口，可忽略）；整体 lr 乘 `min(1, iters/warm)` 斜坡，**无 bias 组**（有意差异 #1，alignment 记录）。warmup 上限两边同为 `min(warmup_epochs, epochs-1)*nb`，上游 round、本地截断。🟡 `warmup_momentum`/`warmup_bias_lr` 上游是可配置参数，本地硬编码 0.8 / 无 bias 概念。
+本地先按 epoch 上限截取 warmup，再乘批次数并取整。momentum 和累积步数按从零开始的迭代序号插值，累积步数从 1 到 ac。学习率仍用全局斜坡，首批使用一步的增量，无单独的 bias 参数组。
 
 ### 4.4 梯度累积与损失尺度
 
@@ -198,8 +195,8 @@
 
 ### 4.7 freeze
 
-- ✅ 已修复（2026-12-29）：支持整数 / 逗号列表 / 模块名语法（`engine.hpp:138-181` ≡ 上游 `trainer.py:386-414`）：整数 N 冻结第 0..N-1 层；列表元素拼装为匹配模式 `model.<x>.`——数字元素按层索引前缀匹配（`freeze=0,1` ≡ `freeze=2`），名称元素按子串匹配（如 `23.cv2` 冻结头部 cv2 分支，实测 36 params）。上游始终冻结 `.dfl`，本地网络无独立 DFL 卷积（16 bins 内联于头部 dfl 投影），该项不适用（alignment 有意差异 #2）。补上游「全冻结」报错（`engine.hpp:173-179` ≡ `trainer.py:414-418`）。验证：`freeze=2` 与 `freeze=0,1` grad_norm 逐位一致（57.9314），`freeze=23.cv2` 冻结 36 params 且训练正常完成。
-- 冻结参数不参与更新但 EMA 仍跟踪（`optim.hpp:34,65-66,88-89`），效果与上游一致。✅
+- 支持整数、逗号列表、方括号列表、YAML 序列及模块路径。例如 `freeze=2` 冻结前两层，`freeze=[2]` 仅冻结第 2 层，`freeze=23.cv2` 冻结对应分支。若冻结后无可训练参数则报错。
+- 冻结层跳过参数和 EMA 更新。冻结的 BatchNorm 使用运行统计量，并保留向前层传递的输入梯度。
 
 ### 4.8 验证 / early stop / 保存 / resume
 
@@ -209,7 +206,7 @@
 - 保存：`last.ckpt` 每轮、`best.safetensors` 仅改进时、`epoch{N}.ckpt` 按 `save_period`（`engine.hpp:359-366`）。🟡 上游 best.pt 含完整状态（optimizer/scaler/ema/args/metrics/git）；本地 best 为 weights-only，ckpt 状态字段较少（`checkpoint.hpp:11-12,50-51`），无 args/metrics 内嵌与版本戳。
 - resume：恢复模型/优化器/steps/rng/lossScale，要求优化器种类一致（`engine.hpp:219-224`）；🟡 无上游的参数兼容白名单（`trainer.py:1081-1125`）。
 - close_mosaic：`epochs-ep<=10` 关 mosaic（`engine.hpp:278-279`）≡ 上游 `epoch>=epochs-close_mosaic`（`trainer.py:513-516`），默认 10（`default.yaml:34`）。✅
-- ✅ NaN 恢复已实现（2026-12-29，`engine.hpp:267-401` ≡ 上游 `trainer.py:1144-1182 _handle_nan_recovery`）：非有限 loss 抛 `NonfiniteLoss`（`loss.hpp:72`），fp32（lossScale==1）下非有限梯度抛同类异常（`optim.hpp:54-56`；fp16 溢出仍照旧跳步，与 GradScaler 语义一致，见 alignment 有意差异 #3）；异常类型 `types.hpp:29-34`（继承 `runtime_error`，兼容既有 catch）。捕获后重载 `last.ckpt`（权重+EMA+优化器 m/v+lossScale+best/stale+rng 重播种，与 resume 同一路径 `checkpoint::load(..., true)`），重试同一 epoch，≤3 次，成功后计数清零。两处有意偏差：(a) 首 epoch——上游仅告警并继续（`trainer.py:1160-1162`），本地 fail-fast 重抛（fp32 无 scaler，继续训练会以 NaN 权重产出垃圾模型）；(b) 3 次重试后仍非有限则抛明确错误。验证（临时注入钩子 `YOLO_NAN_TEST`，提交前已移除）：首 epoch 守卫打印 "cannot recover ... (first epoch)" 且 exit 1；epoch 2 注入 → "attempt 1/3, retrying from last.ckpt" → steps 恢复为 2 → 训练完成 exit 0；regression detect smoke 逐位一致（0.398069/0.308295/70.7803）。
+- 🟡 训练损失、验证指标或无法继续缩放的梯度出现非有限值时，最多重试本轮 3 次。只使用本次训练上一轮保存的 `last.ckpt`。恢复优化器和训练状态，有 EMA 时复制到模型，数据随机数继续推进以避免重播。首轮、关闭保存或缺少检查点时直接报错。普通 resume 仍恢复保存的随机数状态。
 - 🟡 OOM 自动减半 batch（`trainer.py:576-611`）与 `final_eval`（训练后重验证 best，`trainer.py:1061-1079`）未实现，有意偏差：减半会静默改变 batch 及联动的 lr/wd 缩放语义（本地 OOM 直接以 HIP 错误报出，更易定位）；本地 `best.safetensors` 在改进的那次验证后立即保存（EMA 验证），权重即最佳验证时权重，重验证不改变产物。
 
 ### 4.9 上游独有 / 本地独有特性
@@ -237,8 +234,8 @@
 
 - 🟡 **布局：固定 2×2 象限 vs 随机中心**
   - 上游 `Mosaic`（`augment.py:477,514-533,601,614`）：画布 2×imgsz，中心 `yc,xc = uniform(-x, 2s+x)`（`border=(-imgsz//2,-imgsz//2)`），主图可部分出界，最后裁回 imgsz（`augment.py:614`）→ 主图尺度/位置每样本随机。
-  - 本地（`data.hpp:244-247`）：4 象限固定在 `(S/2)` 偏移，每图独立 letterbox 进 `S/2` 象限，无裁切、无随机中心。
-  - 影响：本地图象限内恒为完整缩略图；上游主图常跨象限被裁，目标尺度分布更多样。均为 2×2、p=mosaic、填充 114，核心结构一致。
+  - 本地先将每张图独立 letterbox 到固定象限，再在象限内变换和裁剪图像与标注。
+  - 两边的目标尺度和被裁切概率可能不同。
 - 🟡 **选图**：上游主图=当前样本、其余 `random.choices(buffer)` 或全库随机（`augment.py:496-499`）；本地主图=顺序位置 `pos+b`、其余 `rng()%list.size()`（`data.hpp:246`）。等价（本地无 buffer 概念）。
 
 ### 5.3 MixUp
@@ -248,8 +245,8 @@
 
 ### 5.4 几何 / 其他增强缺失
 
-- ✅ **RandomPerspective 已实现（2026-12-29）**：原 🔴「本地仅等比缩放 + 居中、无平移/缩放增益」为真实 gap。现已在 `data.hpp sample()` 内按上游 `_compute_affine_matrix`（augment.py:1092 附近）实现 `M = T @ Sh @ R @ P @ C`：C 以 region 中心（side/2）为原点；P(2,0/1)=U(-perspective,perspective)；R 取 `cv::getRotationMatrix2D((0,0), U(-degrees,degrees), s)`，s=U(1-scale,1+scale)（scale 仅 float 形式，上游 tuple 形式未支持——已注释）；Sh(0,1)/Sh(1,0)=tan(U(-shear,shear)·π/180)；T=U(0.5-translate,0.5+translate)·side。`perspective≠0` 走 `warpPerspective`，否则 `warpAffine(M[:2])`，border=114，与上游一致。新超参 `degrees=0, translate=.1, scale=.5, shear=0, perspective=0` 取上游 default.yaml 值（translate/scale 默认开启即本次修复的核心），经 engine.hpp 接线、cli.hpp 白名单放行。标签同步变换：polygon 逐点、detect/pose 框四角 → AABB、pose 关键点均过 M（齐次坐标，w 归一）；semantic/depth 稠密目标用同一 M 以 INTER_NEAREST  warp 保持对齐。**RNG 纪律**：仿射参数仅在任一参数非零时采样，全零时不消耗 RNG、与旧管线逐位一致（验证见下）。**有意偏差**：(a) mosaic 下上游对 2S×2S 全局画布做一次仿射再中心裁剪，本地对每个象限独立仿射（掩码栅格化/owner 缓冲绑定每图坐标，全局重构风险大于收益；非 mosaic 路径 region=整幅 S×S，与上游逐位同构）；(b) 镜像先于仿射（上游先仿射后翻转），因全部仿射分布为对称 U(-d,d)，镜像共轭后分布等价；(c) 未实现上游 `box_candidates` 过滤/裁剪——本地 TAL+loss 容忍小框/出界框，与既有 letterbox 行为一致。
-- ✅ **flipud 已实现**：`sample()` 内 `flipv`（垂直镜像，`cv::flip(im,im,0)`），Y lambda 镜像、semantic/depth mask 同步翻转（mirror+flipv 同开时 flip code=-1）、pose flip_idx 重映射条件扩为 `(mirror||flipv)`；pose 无 flip_idx 时 fliplr/flipud 均禁用（对齐上游 augment.py:2857-2860 的 warning 逻辑）。默认 `flipud=0`（上游同），且仅 flipud>0 时消耗 RNG。
+- 🟡 **RandomPerspective** 使用 `T @ Sh @ R @ P @ C`，默认平移 0.1、缩放 0.5。图像与标注共享矩阵。密集标签按最近邻变换整个区域，语义边界填 255，深度填 0。裁剪检测框、过滤退化目标并限制实例掩码的写入范围。保留先翻转后变换和 Mosaic 分象限处理，未复刻上游多边形重采样。
+- **翻转**。每次水平或垂直翻转都分别应用一次 `flip_idx`，变换后出界的关键点设为不可见。没有 `flip_idx` 时禁用姿态翻转。
 - ✅ **bgr 已实现**：对齐上游 `Format._format_img`（augment.py:2478）——图像以 BGR 读入、默认翻转为 RGB 输出，以概率 `bgr` 保持 BGR 原样喂给模型；仅训练生效（`aug` 门控，对齐 dataset.py:368 `bgr=hyp.bgr if self.augment else 0`）。默认 `bgr=0`，仅 bgr>0 时消耗 RNG。
 - 🟡 **CutMix / CopyPaste 不实现（有意偏差）**：上游默认 cutmix=0.0 / copy_paste=0.0（default.yaml:125,130-132），默认配置下无行为差异。CopyPaste 需要逐实例 polygon 保留与 flip/mixup 粘贴模式，本地为「采样时即栅格化」管线、无对应结构；CutMix 需要跨样本配对与标签权重缩放。cli.hpp 白名单会明确拒绝 `cutmix=`/`copy_paste=` 参数而非静默忽略，用户不会误以为生效。
 - **验证（2026-12-29）**：ctest 通过。**精确复现**：detect 冒烟 `translate=0 scale=0`（其余默认 0）→ train_loss=0.398069 / val_loss=0.308295，与 Task 6 基线逐位一致（证明全零时零 RNG 消耗、零开销）。**默认增强（translate/scale 生效，损失预期变化）**：detect 0.398069/0.308295 → 2.64568/0.318968；seg 38.4661/5.49828 → 30.774/5.50606；pose 12.9622/11.8483 → 15.0169/11.852（pose-smoke 无 flip_idx，翻转仍关，差异纯来自仿射）。均无 NaN。**flipud=0.5 bgr=0.5** detect 冒烟正常运行（4.74221/0.313799）。val 路径 `aug=false`，新特性全部关闭，验证不受影响。
@@ -307,11 +304,11 @@
 - ✅ **OKS sigma**：本地 17 点 COCO sigma 表 + 非 17 点时 `1/nk` 均分（`metrics.hpp:179-184`）≡ 上游 `OKS_SIGMA` / `np.ones(nkpt)/nkpt`（`pose_val.py:73-78`）。
 - ✅ **隐藏关键点门控**：本地仅统计 `o.pts[3k+2] > 0` 的 GT 关键点（`metrics.hpp:182`）≡ 上游 `kpt_mask = kpt1[..., 2] != 0`（`metrics.py:270`）。
 - 🟡 **全隐藏框回退**：上游对「GT 关键点全部不可见」的框用 `bboxes` 展开回退（`metrics.py:271-276`、`pose_val.py:171-176`）——但该路径仅在 **COCO 导出**（`_coco_task_overlap`）使用，主验证路径 `_process_batch` 不传 `bboxes`；本地无此需求，主路径行为实际一致。
-- ✅ **Seg 指标评估范围已核实并精确对齐上游（2026-12-29 复核：原 🔴「本地仅框内统计、seg mAP 系统性偏低」为误读）**：重读上游 b068cee `ops.py`/`segment/val.py` 后确认——上游 `process_mask`/`process_mask_native` 对**预测**掩码执行 `crop_mask`（框外像素置 0），GT 掩码**不裁剪**，随后 `mask_iou(pred_cropped, gt_full)`。因此上游的真实语义是「**框内 pred vs 全图 GT**：交集只可能落在框内，框外 GT 像素计入并集记 FN」，并非「全图无门控」。旧本地实现（cell-center 框门控）实际上已逼近该语义；本次任务一度改成的「全图无门控」反而**偏离**上游（框外 pred 激活会越过框计 TP）。现已回改为**精确复刻上游**（`metrics.hpp` seg 分支）：交集仅在 `crop_mask` 后的框内 pred 像素上累加（`truth && pred && inside`），并集仍覆盖全图（`truth || pred`，框外 GT 记 FN），cell-center 判定沿用旧门控的 `4*(r%a.w)` 坐标系（S/4 网格，+2 取格心）。验证：seg-smoke（`datasets/seg-smoke/`，1 epoch/imgsz=64/batch=2，`runs/align-fix4b`）`train_loss=41.9086`、`val_loss=5.98308`、`mask_mAP50-95=0` 与修复前完全一致（smoke 数据过小，AP 恒为 0，无法区分三种路径），ctest 通过，无退化。
+- ✅ **分割 IoU**。预测掩码先按预测框裁剪，框外预测对交集和并集均无贡献。GT 保持完整，框外 GT 仍计入并集。此前的小样本 AP 恒为零，无法证明边界实现正确。
   - **阈值语义**：上游 `process_mask` 对 crop 后掩码 `gt_(0.0)`、`process_mask_native` 用 `torch.gt(c, 0)`（`ops.py`），即 `> 0` 且**无 sigmoid**（proto 系数加权后直接二值化）；本地 `v > 0` 与之等价，保持不变（已在代码注释中说明）。
   - **GT 侧**：上游 segment `val.py:_prepare_batch` 将 GT 掩码插值到 `imgsz//4` 并 `.gt_(0.5)`，**不裁剪到框**；本地 `data.hpp` 用 `fillPoly` 在 `S/4` 网格光栅化多边形，语义一致。
-  - **性能**：每个候选框的全图二值 pred mask 采用**惰性展开**——首次遇到同类 GT 时展开一次（`vector<unsigned char> pm`），后续同类 GT 复用，避免重复 proto×系数 计算；框门控只是在累加时多一个 cell-center 比较，开销可忽略。
-- ✅ **Classify fitness 已修复（2026-12-29）**：上游 `ClassifyMetrics.fitness = (top1 + top5) / 2`（`metrics.py:1424-1473`：`acc = stack((correct[:,0], correct.max(1).values))`；`val.py:91-92`：`n5 = min(preds.shape[1], len(names), 5)` 取前 k 个索引），单标签分类以该 fitness 作为 best 判据；本地原仅 top1。现 `metrics.hpp`：新增 `sum5`，classify 分支对每样本在 C 类 logits 上统计 target 是否落入前 k（k = min(5, nc)，稳定排序、并列按类索引序，与上游 topk 顺序一致）；`score()` 改为 `(sum + sum5) / (2.0 * max(1., count))`；`engine.hpp:302` fitness = -score 随之自动对齐。显示与 CSV：`label()` 由 `"top1"` 改为 `"top1top5avg"`（仅 classify 受影响，其他任务输出不变）；results CSV 的 val 列（`engine.hpp:329`）现记录该均值而非纯 top1。验证：cls-smoke（`datasets/cls-smoke/`，8 类 × 4 train + 2 val，imgsz=64/1 epoch，`runs/task9/train`）`val_loss=2.08465 top1top5avg=0.375` 无 NaN；detect 回归（`runs/task9/reg`，translate=0 scale=0）train_loss=0.398069 / val_loss=0.308295 与修复前逐位一致，ctest 通过。best 判据对齐经代码阅读确认（1 epoch smoke 无法触发改进路径）。
+  - 每个候选仅在遇到同类 GT 时生成一次预测掩码，框外保留零，后续匹配复用。
+- ✅ **分类 fitness**。以 `(top1 + top5) / 2` 选择最佳模型，CSV 列名为 `top1top5avg`。本地直接统计排在目标类别前的类别数，并列按类别索引处理。上游 topk 的并列顺序可能不同。
 - 🟡 **Depth 指标集**：上游 `DepthMetrics` 输出 delta1-3 / abs_rel / rmse / silog，fitness = delta1；本地仅 RMSE（`score()` 返回 RMSE）。本地 depth 为自有任务（dlog/dgrad/dlam 损失），指标集为简化实现。
 - ✅ **Semantic fitness**：上游 `miou`（仅统计有 GT 的类）≡ 本地 `score()` 的 mIoU-over-present-classes（`metrics.hpp:26-33`）。
 
@@ -327,29 +324,10 @@
 
 ## 7. 汇总
 
-按标记所在行统计（含表格状态列，约数）：
-
-| 类别 | 数量 | 说明 |
-| --- | --- | --- |
-| ✅ 已对齐 | ~59 | 数值与行为一致（含 CIoU、TAL 参数、AP 包络、匹配顺序、fitness 权重、EMA、warmup、HSV 等） |
-| 🟡 有意差异 | ~33 | 等价替换、仅影响报告/导出产物、或影响可忽略（DFL π/2 折叠、HSV 白保护、pose fitness 构成、验证输出物缺失等） |
-| 🔴 尚未对齐 | ~15 | 可能影响收敛/指标（见下方优先修复建议） |
-
-### 优先修复建议（🔴 项，按影响排序）
-
-1. ✅ **已修复（2026-12-29，见 §4.2）** **§4.2 默认 lr 调度**：上游 8.4.264 `default.yaml:33` 为 `cos_lr: False`（默认**线性**衰减），本地默认**余弦** one_cycle——默认训练日程不一致，直接影响所有未显式指定 `cos_lr` 的训练。⚠️ `upstream-alignment.md` 第 21 行称「`cos_lr` 默认 True、两者一致」，与 b068cee 不符，**需复核修正该记录**。
-2. ✅ **已核实无需修改（2026-12-29，见 §1.2）** **§1.2 TAL 候选选择**：经重读上游 `tal.py`（b068cee）确认原描述为误读——`count==1` 不是跨 GT 去重，而是丢弃无有效候选的 GT 行（无效 GT 的 topk 索引被填 0 导致计数=topk）；跨 GT 冲突由 `select_highest_overlaps` 按最大 IoU 解决，与本地 match 循环一致；「框内候选排序」与「全局 topk 再 AND 框内 mask」在零 metric 平局之外语义等价。**本地实现无需修改**（已补注释）。
-3. ✅ **已修复（2026-12-29，见 §1.4/§6.5）** **§6.5 / §1.4 Pose OKS 面积因子**：assigner（`tal.py:449`）与 metrics（`pose_val.py:145`）两处上游均用 `box_area × 0.53`，本地两处均改为 `0.53 * w*h`（`detection_loss.hpp` / `metrics.hpp`）；损失侧保持原始面积不变（与上游 `KeypointLoss` 一致）。pose smoke 验证 OKS_mAP50-95 0.90099 → 0.612871，降幅符合预期。
-4. ✅ **已核实为误读并回改为精确对齐上游（2026-12-29，见 §6.5）** **§6.5 Seg 指标评估范围**：重读上游 b068cee `ops.py`/`segment/val.py` 确认原描述为误读——上游对预测掩码 `crop_mask`（框外置 0）、GT 不裁剪，真实语义是「框内 pred vs 全图 GT（框外 GT 记 FN）」，并非全图无门控。旧本地框门控已逼近该语义；任务 4 一度改成的全图无门控反而偏离上游。现已回改为精确复刻上游（`metrics.hpp` seg 分支）：交集仅在框内 pred 像素累加、并集覆盖全图。seg-smoke 验证 train/val loss 与 `mask_mAP50-95=0` 与修复前完全一致，ctest 通过，无退化。
-5. ✅ **已修复（2026-12-29，见 §1.4）** **§1.4 level_range 门控**：`detection_loss.hpp` pose 分支改为两遍门控（`anyGated` 预扫描 + 空回退），最细/最粗 stride 由网格导出（不硬编码 8/32），精确对齐上游 `select_candidates_in_gts`。标准 8/16/32 金字塔下与旧条件逻辑等价，pose smoke train/val loss 与修复前逐位一致、ctest 通过。
-6. ✅ **已修复（2026-12-29，见 §1.3）** **§1.3 widen_thin_boxes**：上游按细长程度动态 widen，本地固定阈值——已对齐（stride 列表由网格导出、`reach = R>1 ? 2*(R-1) : 30`、逐 GT stride 提升、仅框内测试加宽，IoU 保持原框）。
-7. ✅ **已修复（2026-12-29，见 §3.2）** **§3.2 Seg 损失聚合**：聚合分母不同，缺 `overlap_mask` 与语义分支——crop_mask 门控边界与 marea 归一已对齐（`gain·S²/H`），overlap_mask 以 `Batch.owner` 索引缓冲实现（面积降序栅格化，最小覆盖实例拥有像素）；语义分支 N/A（本地无语义头）。
-8. ✅ **已修复（2026-12-29，见 §5.4）** **§5.4 增强缺失**：RandomPerspective（translate=0.1/scale=0.5 默认开启）、flipud、bgr 已实现；CutMix/CopyPaste 为有意偏差（上游默认 p=0，CLI 白名单明确拒绝）。
-9. ✅ **已修复（2026-12-29，见 §6.5）** **§6.5 Classify fitness**：本地 `score()` 改为 `(top1+top5)/2`（k=min(5,nc)，`metrics.hpp` 新增 `sum5` 与 top-k 统计），`label()`/CSV 改为记录该均值（`top1top5avg`）；cls-smoke 验证无 NaN，detect 回归逐位一致。
-10. ✅ **已修复（2026-12-29，见 §4.7/§4.8）** **§4.7 freeze 语法 + §4.8 NaN 恢复**：freeze 支持整数/列表/模块名语法（`engine.hpp:138-181`；`freeze=0,1` ≡ `freeze=2` 逐位一致，`23.cv2` 冻结 36 params，全冻结报错对齐上游）；非有限 loss/梯度抛 `NonfiniteLoss`（`types.hpp`/`loss.hpp`/`optim.hpp`），trainer 重载 `last.ckpt`（权重+EMA+优化器+rng）重试同一 epoch ≤3 次（≡ 上游 `_handle_nan_recovery`，`trainer.py:1144-1182`）。首 epoch fail-fast（上游仅告警继续）为有意偏差；OOM 减半与 `final_eval` 未实现（有意偏差，理由见 §4.8）。注入钩子验证恢复路径 + regression detect smoke 逐位一致（0.398069/0.308295/70.7803）。
+本次静态复核修正了调度、冻结、数值恢复、增强标签、分割候选与验证指标。尚存的训练差异包括 E2E 二次筛选、冲突后的分数归一化、辅助语义损失、梯度尺度和 Mosaic 布局，详见相应小节。
 
 ### 备注
 
 - OBB 角度归一化**已确认对齐**（§1.6/§3.3：本地标签侧 `[0, π/2)` 规范 ≡ 上游 `xyxyxyxy2xywhr`；`sin²(2Δθ)` ≡ `calculate_angle_loss`）。此前「归一化缺失」的结论已撤销；唯一残留为 🟡 DFL 目标 π/2 折叠（`loss.py:242-246`），因角度损失与 ProbIoU 天然 π/2 周期，影响有限。
-- `return loss * batch_size`（§2.4）为上游长期行为，本地经 engine 侧 `report.value * b.n` 补偿，记为已对齐，非 bug。
-- 本报告与 `upstream-alignment.md` 互补：后者记录优化器/warmup/EMA 等已核对一致的条目；本报告聚焦算法差异。两者冲突处以本报告（逐行核对 b068cee 源码）为准，并需回改 `upstream-alignment.md` 第 21 行。
+- 日志聚合与反向传播的损失尺度分别见 §2.4 和 §4.4。
+- 本报告与 `upstream-alignment.md` 互补：后者记录优化器/warmup/EMA 等已核对一致的条目；本报告聚焦算法差异。两者冲突处以本报告（逐行核对 b068cee 源码）为准，并需修正调度记录。

@@ -55,9 +55,15 @@ struct Loss {
                         int b = i / x.hw() / x.c, c = i / x.hw() % x.c, j = i % x.hw(),
                             pos = (j / x.w * 2) * (S / 4) + j % x.w * 2;
                         float t = 0;
-                        for (int k = 0; k < M; k++)
-                            if (gt[k].b == b && gt[k].cls == c)
-                                t = fmaxf(t, masks[k * (S / 4) * (S / 4) + pos]);
+                        int plane = (S / 4) * (S / 4);
+                        if (owner) {
+                            int m = int(owner[b * plane + pos]) - 1;
+                            t = m >= 0 && gt[m].cls == c;
+                        } else {
+                            for (int k = 0; k < M; k++)
+                                if (gt[k].b == b && gt[k].cls == c)
+                                    t = fmaxf(t, masks[k * plane + pos]);
+                        }
 
                         if (x.g)
                             x.g[i] = gain * (sig(x.x[i]) - t) / x.size();

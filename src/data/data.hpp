@@ -146,38 +146,40 @@ struct Dataset {
         int L = ox + (side - W) / 2, U = oy + (side - H) / 2;
         cv::Rect roi(L, U, W, H);
         cv::resize(im, canvas(roi), {W, H});
-        // Upstream RandomPerspective (augment.py:1022, _compute_affine_matrix:1092): M = T @ S @ R @ P @ C in
-        // region-local coords (region = side x side letterbox area at canvas offset (ox,oy); C centers on side/2,
-        // T translates by U(0.5-translate, 0.5+translate) * size). Mirror is applied BEFORE the affine (upstream is
-        // affine-first); all affine distributions are symmetric U(-d,d), so mirror-conjugation yields the same
-        // distribution. Params are sampled only when some are nonzero: with all zero this consumes no RNG and
-        // reproduces the pre-affine pipeline bit-identically. Mosaic deviation: upstream warps ONE global 2S x 2S
-        // canvas then center-crops; locally each quadrant is warped independently (mask rasterization/owner buffers
-        // are tied to per-image canvas coords). Non-mosaic path (region = full S x S) is exactly upstream-faithful.
-        bool affine = false;
+        // Mosaic tiles use independent local transforms. Share the matrix and output extent with dense targets.
+        bool affine = aug && task != "classify" && (degrees || translate || scale || shear || perspective);
         cv::Matx33f M = cv::Matx33f::eye();
-        cv::Mat Mw(3, 3, CV_32F), Mw2(2, 3, CV_32F); // Mw = M (warpPerspective); Mw2 = M[:2] (warpAffine)
-        if (aug && task != "classify" && (degrees || translate || scale || shear || perspective)) {
-            affine = true;
+        float zoom = 1;
+        auto warp = [&](const cv::Mat &src, int interpolation, cv::Scalar border) {
+            cv::Mat dst;
+            if (perspective)
+                cv::warpPerspective(src, dst, M, {side, side}, interpolation, cv::BORDER_CONSTANT, border);
+            else
+                cv::warpAffine(src, dst, cv::Mat(M).rowRange(0, 2), {side, side}, interpolation,
+                               cv::BORDER_CONSTANT, border);
+            return dst;
+        };
+        if (affine) {
             cv::Matx33f C = cv::Matx33f::eye(), P = cv::Matx33f::eye(), R = cv::Matx33f::eye(),
                        Sh = cv::Matx33f::eye(), T = cv::Matx33f::eye();
             C(0, 2) = -side / 2.f;
             C(1, 2) = -side / 2.f;
             if (perspective) {
-                P(2, 0) = float((uniform() * 2 - 1) * perspective);
-                P(2, 1) = float((uniform() * 2 - 1) * perspective);
+                // Reject draws whose projective horizon intersects this tile.
+                for (int attempt = 0; ; attempt++) {
+                    require(attempt < 64, "perspective too large for image size");
+                    P(2, 0) = (uniform() * 2 - 1) * perspective;
+                    P(2, 1) = (uniform() * 2 - 1) * perspective;
+                    if ((fabsf(P(2, 0)) + fabsf(P(2, 1))) * side * .5f < .999f)
+                        break;
+                }
             }
-            if (degrees) {
-                float a = float((uniform() * 2 - 1) * degrees);
-                float s = 1 + float((uniform() * 2 - 1) * scale); // U(1-scale, 1+scale), float-only scale
-                cv::Mat rot = cv::getRotationMatrix2D(cv::Point2f(0, 0), a, s);
-                for (int i = 0; i < 2; i++)
-                    for (int j = 0; j < 3; j++)
-                        R(i, j) = rot.at<float>(i, j);
-            } else if (scale) {
-                float s = 1 + float((uniform() * 2 - 1) * scale);
-                R(0, 0) = R(1, 1) = s;
-            }
+            float angle = degrees ? (uniform() * 2 - 1) * degrees * float(CV_PI) / 180 : 0;
+            if (scale)
+                zoom = 1 + (uniform() * 2 - 1) * scale;
+            R(0, 0) = R(1, 1) = zoom * cosf(angle);
+            R(0, 1) = zoom * sinf(angle);
+            R(1, 0) = -R(0, 1);
             if (shear) {
                 Sh(0, 1) = tanf(float((uniform() * 2 - 1) * shear) * float(CV_PI) / 180);
                 Sh(1, 0) = tanf(float((uniform() * 2 - 1) * shear) * float(CV_PI) / 180);
@@ -189,32 +191,18 @@ struct Dataset {
                 T(0, 2) = T(1, 2) = side / 2.f;
             }
             M = T * Sh * R * P * C;
-            cv::Mat region(side, side, CV_8UC3, cv::Scalar(114, 114, 114));
-            for (int r = 0; r < side; r++)
-                memcpy(region.ptr(r), canvas.ptr(oy + r) + ox * 3, size_t(side) * 3);
-            memcpy(Mw.data, M.val, sizeof(M.val));
-            for (int i = 0; i < 2; i++)
-                for (int j = 0; j < 3; j++)
-                    Mw2.at<float>(i, j) = M(i, j);
-            cv::Mat warped;
-            if (perspective)
-                cv::warpPerspective(region, warped, Mw, cv::Size(side, side), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
-                                    cv::Scalar(114, 114, 114));
-            else
-                cv::warpAffine(region, warped, Mw2, cv::Size(side, side), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
-                               cv::Scalar(114, 114, 114));
-            warped.copyTo(canvas(cv::Rect(ox, oy, side, side)));
+            cv::Mat region = canvas(cv::Rect(ox, oy, side, side));
+            warp(region, cv::INTER_LINEAR, cv::Scalar::all(114)).copyTo(region);
         }
         auto X = [&](float a) { return L + (mirror ? 1 - a : a) * W; };
         auto Y = [&](float a) { return U + (flipv ? 1 - a : a) * H; };
-        // Canvas -> canvas through the affine (region-local M, homogeneous; the w-division is a no-op when
-        // perspective == 0). Deviation: no upstream box_candidates filtering/clipping - local TAL+loss tolerate
-        // small/out-of-canvas objects, consistent with existing letterbox behavior.
+        // Homogeneous coordinates are local to the tile.
         auto A = [&](float &x, float &y) {
             if (!affine)
                 return;
             float u = x - ox, v = y - oy;
             float w = M(2, 0) * u + M(2, 1) * v + M(2, 2);
+            require(w > 1e-6f, "singular perspective transform, reduce perspective or imgsz");
             x = (M(0, 0) * u + M(0, 1) * v + M(0, 2)) / w + ox;
             y = (M(1, 0) * u + M(1, 1) * v + M(1, 2)) / w + oy;
         };
@@ -231,23 +219,17 @@ struct Dataset {
             if (mirror || flipv)
                 cv::flip(mask, mask, mirror && flipv ? -1 : (flipv ? 0 : 1));
             cv::resize(mask, mask, {W, H}, 0, 0, cv::INTER_NEAREST);
-            if (affine) {
-                // Upstream warps semantic/depth targets with the same affine (nearest); keep image and target aligned
-                cv::Mat mreg(side, side, mask.type(), cv::Scalar::all(0));
-                mreg(cv::Rect(L - ox, U - oy, W, H)) = mask;
-                cv::Mat mw;
-                if (perspective)
-                    cv::warpPerspective(mreg, mw, Mw, cv::Size(side, side), cv::INTER_NEAREST, cv::BORDER_CONSTANT,
-                                        cv::Scalar::all(0));
-                else
-                    cv::warpAffine(mreg, mw, Mw2, cv::Size(side, side), cv::INTER_NEAREST, cv::BORDER_CONSTANT,
-                                   cv::Scalar::all(0));
-                mask = mw.rowRange(U - oy, U - oy + H).colRange(L - ox, L - ox + W);
-            }
+            // Map labels before padding so a semantic ignore pixel stays 255 even with a custom LUT.
+            cv::Scalar pad = cv::Scalar::all(dep ? 0 : 255);
+            cv::Mat target(side, side, CV_32F, pad);
             for (int r = 0; r < H; r++)
                 for (int c = 0; c < W; c++)
-                    out.dense[(b * S + r + U) * S + L + c] =
+                    target.at<float>(r + U - oy, c + L - ox) =
                         dep ? mask.at<uint16_t>(r, c) / depthScale : lut[mask.at<unsigned char>(r, c)];
+            if (affine)
+                target = warp(target, cv::INTER_NEAREST, pad);
+            cv::Mat dense(S, S, CV_32F, out.dense.data() + size_t(b) * S * S);
+            target.copyTo(dense(cv::Rect(ox, oy, side, side)));
             return;
         }
         auto path = dataset::labelPath(item.file, "labels", ".txt");
@@ -266,16 +248,32 @@ struct Dataset {
                 require(std::isfinite(u), "nonfinite label");
                 v.push_back(u);
             }
+            auto clip = [&](float &x, float &y) {
+                x = std::clamp(x, float(ox), float(ox + side));
+                y = std::clamp(y, float(oy), float(oy + side));
+            };
+            auto keep = [&](float w, float h, float area, float threshold) {
+                return w > 2 && h > 2 && w * h > threshold * area * zoom * zoom;
+            };
             if (task == "segment" || task == "obb" || (task == "detect" && v.size() > 4)) {
                 require(v.size() >= 6 && v.size() % 2 == 0, "invalid polygon " + paths::utf8(path));
                 vector<cv::Point2f> pts;
                 vector<cv::Point> poly;
                 float x0 = S, y0 = S, x1 = 0, y1 = 0;
+                float left = S, top = S, right = 0, bottom = 0;
                 for (int i = 0; i < int(v.size()); i += 2) {
                     float x = X(v[i]), y = Y(v[i + 1]);
-                    A(x, y); // upstream maps every canvas coord through the affine
+                    left = min(left, x);
+                    right = max(right, x);
+                    top = min(top, y);
+                    bottom = max(bottom, y);
+                    A(x, y);
+                    if (task == "segment")
+                        poly.emplace_back(cv::saturate_cast<int>(floor((x - ox) / 4)),
+                                          cv::saturate_cast<int>(floor((y - oy) / 4)));
+                    if (affine)
+                        clip(x, y);
                     pts.emplace_back(x, y);
-                    poly.emplace_back(int(x / 4), int(y / 4));
                     x0 = min(x0, x);
                     y0 = min(y0, y);
                     x1 = max(x1, x);
@@ -285,12 +283,16 @@ struct Dataset {
                 o.y = (y0 + y1) / 2;
                 o.w = x1 - x0;
                 o.h = y1 - y0;
+                if (affine && !keep(o.w, o.h, (right - left) * (bottom - top), .01f))
+                    continue;
                 if (task == "obb") {
                     auto r = cv::minAreaRect(pts);
                     o.x = r.center.x;
                     o.y = r.center.y;
                     o.w = r.size.width;
                     o.h = r.size.height;
+                    if (affine && (o.w <= 0 || o.h <= 0))
+                        continue;
                     o.angle = r.angle * CV_PI / 180;
                     while (o.angle < 0) {
                         swap(o.w, o.h);
@@ -305,7 +307,12 @@ struct Dataset {
                     int m = S / 4, off = out.masks.size();
                     out.masks.resize(off + m * m);
                     cv::Mat mask(m, m, CV_32F, out.masks.data() + off);
-                    cv::fillPoly(mask, vector<vector<cv::Point>>{poly}, 1);
+                    cv::Mat tile = mask(cv::Rect(ox / 4, oy / 4, side / 4, side / 4));
+                    cv::fillPoly(tile, vector<vector<cv::Point>>{poly}, 1);
+                    if (affine && !cv::countNonZero(tile)) {
+                        out.masks.resize(off);
+                        continue;
+                    }
                 }
             } else {
                 require(v.size() == 4 + (task == "pose" ? nk * dim : 0), "label shape " + paths::utf8(path));
@@ -313,6 +320,7 @@ struct Dataset {
                 o.y = Y(v[1]);
                 o.w = W * v[2];
                 o.h = H * v[3];
+                require(o.w >= 0 && o.h >= 0, "negative box");
                 if (affine) {
                     // Upstream maps box corners through M; output stays axis-aligned -> AABB of transformed corners
                     float cx[4] = {o.x - o.w / 2, o.x + o.w / 2, o.x - o.w / 2, o.x + o.w / 2};
@@ -325,6 +333,10 @@ struct Dataset {
                         ny0 = min(ny0, cy[k]);
                         ny1 = max(ny1, cy[k]);
                     }
+                    clip(nx0, ny0);
+                    clip(nx1, ny1);
+                    if (!keep(nx1 - nx0, ny1 - ny0, o.w * o.h, .1f))
+                        continue;
                     o.x = (nx0 + nx1) / 2;
                     o.y = (ny0 + ny1) / 2;
                     o.w = nx1 - nx0;
@@ -332,13 +344,16 @@ struct Dataset {
                 }
                 if (task == "pose")
                     for (int j = 0; j < nk; j++) {
-                        // flip_idx remap as upstream RandomFlip (applied once per flip here; upstream applies it per
-                        // RandomFlip call, so both-flips differs only for non-involution flip_idx - see report 5.4)
-                        int k = 4 + ((mirror || flipv) && !flip.empty() ? flip.at(j) : j) * dim;
-                        o.pts[j * 3] = X(v[k]);
-                        o.pts[j * 3 + 1] = Y(v[k + 1]);
-                        A(o.pts[j * 3], o.pts[j * 3 + 1]);
-                        o.pts[j * 3 + 2] = dim == 3 ? v[k + 2] : 1;
+                        int index = mirror ? flip.at(j) : j;
+                        if (flipv)
+                            index = flip.at(index);
+                        int k = 4 + index * dim;
+                        float x = X(v[k]), y = Y(v[k + 1]);
+                        A(x, y);
+                        bool visible = x >= ox && x <= ox + side && y >= oy && y <= oy + side;
+                        o.pts[j * 3] = x;
+                        o.pts[j * 3 + 1] = y;
+                        o.pts[j * 3 + 2] = visible ? (dim == 3 ? v[k + 2] : 1) : 0;
                     }
             }
             require(o.w >= 0 && o.h >= 0, "negative box");
@@ -383,7 +398,7 @@ struct Dataset {
                             area += out.masks[k * mh + p] > 0;
                         order.push_back({k, area});
                     }
-                stable_sort(order.begin(), order.end(), [](auto &u, auto &v) { return u.second > v.second; });
+                std::stable_sort(order.begin(), order.end(), [](auto &u, auto &v) { return u.second > v.second; });
                 for (auto &e : order)
                     for (int p = 0; p < mh; p++)
                         if (out.masks[e.first * mh + p] > 0)

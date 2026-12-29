@@ -26,9 +26,16 @@ struct Args {
             }
             if (s.starts_with("cfg=")) {
                 auto cfg = io::loadYaml(paths::fromUtf8(s.substr(4)));
-                for (auto kv : cfg)
-                    if (!kv.second.IsNull())
-                        v[kv.first.as<Str>()] = kv.second.as<Str>();
+                for (auto kv : cfg) {
+                    if (kv.second.IsNull())
+                        continue;
+                    auto key = kv.first.as<Str>();
+                    if (key == "freeze" && kv.second.IsSequence()) {
+                        kv.second.SetStyle(YAML::EmitterStyle::Flow);
+                        v[key] = YAML::Dump(kv.second);
+                    } else
+                        v[key] = kv.second.as<Str>();
+                }
             } else if (pos != Str::npos)
                 v[s.substr(0, pos)] = s.substr(pos + 1);
             else if (tasks.contains(s))

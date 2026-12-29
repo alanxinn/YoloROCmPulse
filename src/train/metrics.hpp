@@ -89,14 +89,14 @@ struct Metrics {
                         pred = c;
                 if (data.task == "classify") {
                     sum += pred == target;
-                    // top-k membership, k = min(5, nc), ties broken by class index (upstream val.py topk order).
-                    int k = min(5, C);
-                    vector<pair<float, int>> s;
-                    s.reserve(C);
-                    for (int c = 0; c < C; c++)
-                        s.push_back({a[x.at(q, c, r)], c});
-                    std::stable_sort(s.begin(), s.end(), [](auto &p, auto &q) { return p.first > q.first; });
-                    sum5 += any_of(s.begin(), s.begin() + k, [&](auto &p) { return p.second == int(target); });
+                    // Count classes ranked ahead of the target, breaking ties as for top-1.
+                    int rank = 0;
+                    float score = a[x.at(q, int(target), r)];
+                    for (int c = 0; c < C && rank < 5; c++) {
+                        float other = a[x.at(q, c, r)];
+                        rank += other > score || (other == score && c < target);
+                    }
+                    sum5 += rank < 5;
                     count++;
                 } else {
                     uni[int(target)]++;
@@ -176,12 +176,7 @@ struct Metrics {
                 }
                 T t = xs[level];
                 int stride = S / t.w;
-                // Full-image pred mask for this candidate: proto row x coefficients, binarized >0 with NO sigmoid,
-                // matching upstream process_mask's gt_(0.0) (ops.py). Expanded lazily once per candidate (only when a
-                // same-class GT exists) and reused across GTs. Upstream mask_iou compares crop_mask(pred) against the
-                // FULL-image GT (ops.py segment/val.py): crop_mask zeros pred pixels outside the predicted box, while
-                // GT masks are never cropped. We reproduce that exactly by gating the intersection to in-box pixels
-                // but keeping the union over the whole proto grid, so out-of-box GT pixels count as false negatives.
+                // Cache the cropped prediction once. Each GT still spans the whole prototype grid.
                 vector<unsigned char> pm;
                 for (int m = 0; m < int(b.gt.size()); m++) {
                     auto &o = b.gt[m];
@@ -211,6 +206,8 @@ struct Metrics {
                         if (pm.empty()) {
                             pm.resize(a.hw());
                             for (int r = 0; r < a.hw(); r++) {
+                                if (!inMaskBox(d.box, r, a.w, a.h, S))
+                                    continue;
                                 float v = 0;
                                 for (int k = 0; k < 32; k++)
                                     v += proto[a.at(q, k, r)] * extras[level][t.at(q, 4 * R + C + k, j)];
@@ -218,15 +215,9 @@ struct Metrics {
                             }
                         }
                         int in = 0, un = 0;
-                        float xl = d.box.x - d.box.w / 2, xr = d.box.x + d.box.w / 2;
-                        float yt = d.box.y - d.box.h / 2, yb = d.box.y + d.box.h / 2;
                         for (int r = 0; r < a.hw(); r++) {
                             bool truth = b.masks[m * a.hw() + r] > 0, pred = pm[r] != 0;
-                            // Intersection only where pred is inside the predicted box (crop_mask on pred);
-                            // union over the full grid so out-of-box GT counts as FN, matching upstream.
-                            float cx = 4 * (r % a.w) + 2, cy = 4 * (r / a.w) + 2;
-                            bool inside = cx >= xl && cx <= xr && cy >= yt && cy <= yb;
-                            in += truth && pred && inside;
+                            in += truth && pred;
                             un += truth || pred;
                         }
                         overlap = float(in) / max(un, 1);

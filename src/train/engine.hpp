@@ -58,6 +58,10 @@ struct Trainer {
         ds.perspective = a.real("perspective", ds.perspective);
         ds.flipud = a.real("flipud", ds.flipud);
         ds.bgr = a.real("bgr", ds.bgr);
+        require(ds.flipud >= 0 && ds.flipud <= 1 && ds.bgr >= 0 && ds.bgr <= 1, "flipud and bgr must be in [0,1]");
+        require(ds.translate >= 0 && ds.translate <= 1 && ds.scale >= 0 && ds.degrees >= 0 &&
+                    ds.shear >= 0 && ds.shear < 90 && ds.perspective >= 0,
+                "invalid augmentation: check translate, scale, degrees, shear and perspective");
         ds.mixup = a.real("mixup", 0);
         ds.mosaic = a.real("mosaic", 1);
         float frac = a.real("fraction", 1);
@@ -127,7 +131,8 @@ struct Trainer {
                     cout << "val images=" << j + b.n << "/" << ds.val.size() << endl;
             }
             double value = total / ds.val.size(), score = metrics.score();
-            require(std::isfinite(score), "invalid metric");
+            if (!std::isfinite(score))
+                throw NonfiniteLoss("nonfinite validation metric");
             cout << "val_loss=" << value << " " << metrics.label() << "=" << score << endl;
             return pair{value, score};
         };
@@ -135,39 +140,31 @@ struct Trainer {
             validate();
             return;
         }
-        // Upstream freeze (trainer.py:386-414): int N freezes layer indices 0..N-1; a list's
-        // elements become match patterns "model.<x>." tested as substrings of parameter names
-        // (e.g. 23.cv2 freezes the head's cv2 branch). A comma-free numeric value keeps the
-        // integer form (bit-identical behavior); comma lists / name patterns take the list path.
-        // Note: upstream always freezes .dfl too; local nets have no DFL conv (16 bins inline in
-        // the head's dfl projection), so there is no equivalent layer to freeze here.
+        // An integer freezes the first N layers. Lists name individual layers or branches, e.g. [0, 23.cv2].
         Str freezeArg = a.get("freeze", "0");
         int frozen = 0;
-        auto isIndex = [](const Str &s) { return s.find_first_not_of("0123456789") == Str::npos; };
-        if (isIndex(freezeArg)) {
+        if (!freezeArg.empty() && freezeArg.find_first_not_of("0123456789") == Str::npos) {
             int freeze = a.integer("freeze", 0);
             for (auto &[k, p] : g.params)
-                if (stoi(k.substr(6)) < freeze) {
+                if (k.starts_with("model.") && stoi(k.substr(6)) < freeze) {
                     p.frozen = true;
                     frozen++;
                 }
         } else {
-            size_t pos = 0;
-            while (true) {
-                auto comma = freezeArg.find(',', pos);
-                Str x = freezeArg.substr(pos, comma == Str::npos ? Str::npos : comma - pos);
-                if (!x.empty()) {
-                    Str pat = "model." + x + ".";
-                    for (auto &[k, p] : g.params)
-                        if (!p.frozen && (isIndex(x) ? k.starts_with(pat)
-                                                     : k.find(pat) != Str::npos)) {
-                            p.frozen = true;
-                            frozen++;
-                        }
-                }
-                if (comma == Str::npos)
-                    break;
-                pos = comma + 1;
+            require(!freezeArg.empty() && freezeArg.front() != '-', "invalid freeze argument");
+            auto layers = YAML::Load(freezeArg.starts_with('[') ? freezeArg : "[" + freezeArg + "]");
+            require(layers.IsSequence(), "expected a list of layers for freeze");
+            for (const auto &layer : layers) {
+                Str x = layer.as<Str>(), pat = "model." + x + ".";
+                bool found = false;
+                for (auto &[k, p] : g.params)
+                    if (k.starts_with(pat)) {
+                        found = true;
+                        frozen += !p.frozen;
+                        p.frozen = true;
+                    }
+                if (!found)
+                    cerr << "freeze entry matched no parameters: " << x << endl;
             }
         }
         // Upstream raises if nothing is left trainable (trainer.py:414-418).
@@ -181,14 +178,14 @@ struct Trainer {
             cout << "freeze=" << freezeArg << " froze " << frozen << " params" << endl;
         int nb = (ds.train.size() + batch - 1) / batch,
             nbs = max(1, a.integer("nbs", 64)),
-            ac = max(1, (int)llround(a.integer("nbs", 64) / float(batch))),
+            nominal = a.integer("accumulate", max(1, int(std::nearbyint(double(nbs) / batch)))),
             patience = a.integer("patience", 100), period = a.integer("save_period", -1);
         // Upstream: accumulate capped at len(train_loader)*epochs; user override still allowed.
-        ac = a.v.contains("accumulate") ? ac : max(1, min(ac, nb * epochs));
+        int ac = a.v.contains("accumulate") ? nominal : min(nominal, nb * epochs);
         // Upstream build_optimizer auto rule: MuSGD when iterations>10000, else AdamW with lr_fit.
         Str optimizer = a.get("optimizer", resume ? state.optimizer : "auto");
         bool autoOpt = optimizer == "auto";
-        int iterations = (nb + max(batch, nbs) - 1) / max(batch, nbs) * epochs;
+        auto iterations = (ds.train.size() + max(batch, nbs) - 1) / max(batch, nbs) * epochs;
         if (autoOpt)
             optimizer = iterations > 10000 ? "MuSGD" : "AdamW";
         Optimizer opt(g, optimizer, a.flag("ema", true));
@@ -205,7 +202,7 @@ struct Trainer {
         float mom = a.v.contains("momentum") ? a.real("momentum", .937)
                                              : autoOpt ? .9f : .937f;
         opt.momentum = mom;
-        opt.decay = a.real("weight_decay", .0005) * batch * ac / nbs; // upstream wd scaling
+        opt.decay = a.real("weight_decay", .0005) * batch * nominal / nbs; // upstream wd scaling
         opt.clip = a.real("clip", 10);
         require(ac >= 1 && mom >= 0 && mom < 1 && opt.clip > 0, "invalid optimizer options");
         // Upstream: AdamW/Adam get lr_fit=round(0.002*5/(4+nc),6) unless lr0 given; else lr0=.01.
@@ -215,7 +212,7 @@ struct Trainer {
                       : .01f,
               lrf = a.real("lrf", .01f),
               // Upstream: warmup capped at min(warmup_epochs, epochs-1) epochs.
-              warm = (int)(min(a.real("warmup_epochs", 3.0), double(epochs - 1))) * nb;
+              warm = std::nearbyint(std::clamp(a.real("warmup_epochs", 3.f), 0.f, float(epochs - 1)) * nb);
         if (resume) {
             require(state.optimizer == opt.kind, "optimizer mismatch");
             checkpoint::load(file, &g, true);
@@ -281,8 +278,9 @@ struct Trainer {
                     loss.ratio = .8f - .7f * t;
                     // Upstream 8.4.264 default is cos_lr=False: linear decay max(1-x/epochs,0)*(1-lrf)+lrf
                     // (trainer.py _setup_scheduler); cos_lr=True switches to one_cycle cosine 1->lrf.
-                    float decay = a.flag("cos_lr", false) ? .5f * (1 + cosf(t * std::numbers::pi))
-                                                          : max(1.f - float(ep) / epochs, 0.f);
+                    float phase = float(ep) / epochs;
+                    float decay = a.flag("cos_lr", false) ? .5f * (1 + cosf(phase * std::numbers::pi_v<float>))
+                                                          : 1.f - phase;
                     float lr = lr0 * (lrf + (1 - lrf) * decay);
                     int accum = 0;
                     double trainLoss = 0, norm = 0;
@@ -313,10 +311,10 @@ struct Trainer {
                         }
                         accum++;
                         // Upstream warmup ramps: accumulate 1->ac and momentum warmup_momentum(.8)->mom.
-                        float wp = warm > 0 ? min(1.f, float(ep * nb + i + 1) / warm) : 1.f;
+                        float wp = warm > 0 ? min(1.f, float(ep * nb + i) / warm) : 1.f;
                         opt.momentum = .8f + (mom - .8f) * wp;
-                        int effAc = max(1, (int)ceil(wp * ac));
-                        if (accum == effAc || i + 1 == nb) {
+                        int effAc = int(std::nearbyint(1.f + wp * (ac - 1)));
+                        if (accum >= effAc || i + 1 == nb) {
                             // Local simplification: lr ramp instead of upstream per-group bias_lr ramp.
                             opt.lr = lr * min(1.f, float(ep * nb + i + 1) / max(1.f, warm));
                             float gn = opt.step(accum);
@@ -341,7 +339,12 @@ struct Trainer {
                     pair<double, double> stats = {trainLoss, 0};
                     if (val) {
                         opt.swapEMA();
-                        stats = validate();
+                        try {
+                            stats = validate();
+                        } catch (...) {
+                            opt.swapEMA();
+                            throw;
+                        }
                         opt.swapEMA();
                     }
                     float fitness = val ? (task == "depth" ? stats.second : -stats.second) : trainLoss;
@@ -382,19 +385,24 @@ struct Trainer {
                     // and retry the same epoch; stale gradients are cleared by g.zero() at the
                     // top of the retried epoch. First epoch or missing checkpoint: rethrow.
                     fs::path lastPath = dir / "weights" / "last.ckpt";
-                    if (ep == startEpoch || !fs::exists(lastPath)) {
+                    if (ep == startEpoch || !save || !fs::exists(lastPath)) {
                         cerr << e.what() << " detected but cannot recover from last.ckpt"
-                             << (ep == startEpoch ? " (first epoch)" : " (checkpoint missing)") << endl;
+                             << (ep == startEpoch ? " (first epoch)" : !save ? " (save disabled)" : " (checkpoint missing)")
+                             << endl;
                         throw;
                     }
                     if (++nanAttempts > 3)
-                        throw runtime_error("training failed: loss stayed non-finite after 3 recovery attempts");
+                        throw runtime_error("training failed: non-finite values after 3 recovery attempts");
                     cerr << e.what() << " detected (attempt " << nanAttempts << "/3), retrying epoch " << ep + 1
                          << " from last.ckpt..." << endl;
                     state = checkpoint::load(lastPath, &g, true);
+                    require(state.epoch == ep && state.model == arch.id && state.optimizer == opt.kind && state.data == data,
+                            "recovery checkpoint does not match current training run");
                     opt.steps = state.steps;
-                    std::istringstream rs(state.rng);
-                    require(bool(rs >> rng), "bad RNG in checkpoint");
+                    // Start from the smoothed weights. Advance the data RNG naturally to avoid replaying a bad batch.
+                    for (auto &[name, p] : g.params)
+                        if (p.ema)
+                            copygpu(p.t.x, p.ema, p.t.size());
                 }
             }
             if (patienceStop)

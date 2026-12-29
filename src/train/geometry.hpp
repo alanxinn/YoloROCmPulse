@@ -7,6 +7,12 @@ struct Box {
     float x, y, w, h, a;
 };
 GPU_HD inline Box boxOf(const Object &o) { return {o.x, o.y, o.w, o.h, o.angle}; }
+// crop_mask uses integer grid coordinates and excludes the right and bottom edges.
+GPU_HD inline bool inMaskBox(Box box, int p, int w, int h, int size) {
+    int col = p % w, row = p / w;
+    return col >= (box.x - box.w * .5f) * w / size && col < (box.x + box.w * .5f) * w / size &&
+           row >= (box.y - box.h * .5f) * h / size && row < (box.y + box.h * .5f) * h / size;
+}
 GPU_HD inline float iou(Box a, Box b, bool ciou = false) {
     float l = fmaxf(a.x - a.w / 2, b.x - b.w / 2), r = fminf(a.x + a.w / 2, b.x + b.w / 2),
           t = fmaxf(a.y - a.h / 2, b.y - b.h / 2), d = fminf(a.y + a.h / 2, b.y + b.h / 2);

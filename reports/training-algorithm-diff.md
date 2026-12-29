@@ -20,7 +20,7 @@
 | 2 | §1.2 TAL 候选选择：全局 topk + `count==1` 去重（冲突 anchor 丢弃） | ✅ 已核实无需修改（2026-12-29，原描述为误读，见 §1.2） |
 | 3 | §6.5/§1.4 Pose OKS 面积因子 0.53（assigner + metrics 两处） | ✅ 已修复并验证（2026-12-29，见 §1.4/§6.5） |
 | 4 | §6.5 Seg 指标评估范围：全图 mask_iou 代替仅框内统计 | ✅ 已核实为误读并回改为精确对齐上游（2026-12-29，见 §6.5） |
-| 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ⬜ 待处理 |
+| 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ✅ 已修复并验证（2026-12-29，见 §1.4） |
 | 6 | §1.3 widen_thin_boxes / min_stride 门控 | ⬜ 待处理 |
 | 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ⬜ 待处理 |
 | 8 | §5.4 增强缺失：RandomPerspective（translate/scale）、CutMix、CopyPaste、flipud、bgr | ⬜ 待处理 |
@@ -69,10 +69,10 @@
 
 ### 1.4 Pose 标签分配
 
-- 🔴 **level_range 门控**
-  - 上游 `PoseTaskAlignedAssigner`：`level_range=(2.0, 12.0)`，最细/最粗层始终开放；若门控后为空则回退到无门控。
-  - 本地：硬编码 `(stride > 8 && side < 2*stride) || (stride < 32 && side > 12*stride)`，其中 `side = sqrt(w*h)`。
-  - 影响：门控条件不同（上游是连续比例 + 边界开放 + 空回退；本地是离散阈值 + 无回退），关键点点位分配可能不同。
+- ✅ **level_range 门控已修复（2026-12-29）**
+  - 上游 `PoseTaskAlignedAssigner.select_candidates_in_gts`（`tal.py`，b068cee）：`level_range=(2.0, 12.0)`，`side = sqrt(w*h)`；anchor 通过门控当且仅当 `2*stride <= side <= 12*stride`，且最细/最粗金字塔层（`stride == s.min()` / `s.max()`，对全部层取最值而非硬编码 8/32）始终开放。门控后若某 GT 无任何候选，则回退保留其全部框内（无门控）候选：`torch.where(gated.any(-1, keepdim=True), gated, mask)`。
+  - 本地（`detection_loss.hpp`，仅 `pose && R==1` 分支，两遍实现）：预扫描置 `anyGated`（该 GT 是否存在通过门控的框内 anchor），主循环仅当 `anyGated && !gate(...)` 时跳过，精确复刻「空则回退」；最细/最粗 stride 由网格导出 `sMin = S / max(w)`、`sMax = S / min(w)`（整数除法与 kernel 的 `stride = S / t.w` 一致）。
+  - 等价性说明：对标准 8/16/32 金字塔，新门控 `(side >= 2*stride || stride <= sMin) && (side <= 12*stride || stride >= sMax)` 与旧硬编码条件 `(stride > 8 && side < 2*stride) || (stride < 32 && side > 12*stride)` 的否定式逻辑等价；实际行为增量仅为空回退与对非 8/32 stride 的鲁棒性。pose smoke（imgsz=64，stride 仍为 8/16/32）train/val loss 与修复前逐位一致（门控等价 + 回退未触发），ctest 通过。
 
 - ✅ **OKS 面积因子已修复（2026-12-29）**
   - 上游 `PoseTaskAlignedAssigner`：OKS 的 area = `box_area * 0.53`（`tal.py:449`，注释 "as in PoseValidator"，来自 xtcocoapi）。
@@ -333,7 +333,7 @@
 2. ✅ **已核实无需修改（2026-12-29，见 §1.2）** **§1.2 TAL 候选选择**：经重读上游 `tal.py`（b068cee）确认原描述为误读——`count==1` 不是跨 GT 去重，而是丢弃无有效候选的 GT 行（无效 GT 的 topk 索引被填 0 导致计数=topk）；跨 GT 冲突由 `select_highest_overlaps` 按最大 IoU 解决，与本地 match 循环一致；「框内候选排序」与「全局 topk 再 AND 框内 mask」在零 metric 平局之外语义等价。**本地实现无需修改**（已补注释）。
 3. ✅ **已修复（2026-12-29，见 §1.4/§6.5）** **§6.5 / §1.4 Pose OKS 面积因子**：assigner（`tal.py:449`）与 metrics（`pose_val.py:145`）两处上游均用 `box_area × 0.53`，本地两处均改为 `0.53 * w*h`（`detection_loss.hpp` / `metrics.hpp`）；损失侧保持原始面积不变（与上游 `KeypointLoss` 一致）。pose smoke 验证 OKS_mAP50-95 0.90099 → 0.612871，降幅符合预期。
 4. ✅ **已核实为误读并回改为精确对齐上游（2026-12-29，见 §6.5）** **§6.5 Seg 指标评估范围**：重读上游 b068cee `ops.py`/`segment/val.py` 确认原描述为误读——上游对预测掩码 `crop_mask`（框外置 0）、GT 不裁剪，真实语义是「框内 pred vs 全图 GT（框外 GT 记 FN）」，并非全图无门控。旧本地框门控已逼近该语义；任务 4 一度改成的全图无门控反而偏离上游。现已回改为精确复刻上游（`metrics.hpp` seg 分支）：交集仅在框内 pred 像素累加、并集覆盖全图。seg-smoke 验证 train/val loss 与 `mask_mAP50-95=0` 与修复前完全一致，ctest 通过，无退化。
-5. **§1.4 level_range 门控**：上游 `PoseTaskAlignedAssigner` 有 `(2.0, 12.0)` 层门控（空则回退），本地无。
+5. ✅ **已修复（2026-12-29，见 §1.4）** **§1.4 level_range 门控**：`detection_loss.hpp` pose 分支改为两遍门控（`anyGated` 预扫描 + 空回退），最细/最粗 stride 由网格导出（不硬编码 8/32），精确对齐上游 `select_candidates_in_gts`。标准 8/16/32 金字塔下与旧条件逻辑等价，pose smoke train/val loss 与修复前逐位一致、ctest 通过。
 6. **§1.3 widen_thin_boxes**：上游按细长程度动态 widen，本地固定阈值。
 7. **§3.2 Seg 损失聚合**：聚合分母不同，缺 `overlap_mask` 与语义分支。
 8. **§5.4 增强缺失**：RandomPerspective、CutMix、CopyPaste、flipud、bgr 通道序均无。

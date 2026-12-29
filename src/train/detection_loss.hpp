@@ -13,12 +13,35 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
     auto cand = g.tmp.alloc(max(1, M * candidates), true),
          overlaps = g.tmp.alloc(max(1, M * candidates), true);
     float *ids = g.tmp.alloc(max(1, M * K), true), *scores = g.tmp.alloc(max(1, M * K), true);
+    // Pose level_range gate: finest/coarsest pyramid strides taken from the grid (upstream compares the anchor
+    // stride to s.min()/s.max() over all levels rather than hardcoding 8/32). Integer division matches the
+    // kernel's stride = S / t.w exactly.
+    int wMax = max(max(xs[0].w, xs[1].w), xs[2].w), wMin = min(min(xs[0].w, xs[1].w), xs[2].w);
+    float sMin = S / wMax, sMax = S / wMin;
     // Task-aligned positive selection. Decode once and rank across all pyramid levels.
     run(
         M, GPU_LAMBDA(int m) {
             const Object &o = gt[m];
             float top[30] = {}, ov[30] = {};
             int ind[30] = {};
+            float side = pose && R == 1 ? sqrtf(o.w * o.h) : 0;
+            bool anyGated = false;
+            if (pose && R == 1) {
+                // Upstream PoseTaskAlignedAssigner.select_candidates_in_gts: an anchor passes the level_range
+                // (2, 12) gate when 2*stride <= side <= 12*stride, and the finest/coarsest pyramid levels stay
+                // open regardless of side. A gt the gate would leave without candidates keeps its ungated in-box
+                // candidates (empty fallback), so first check whether any in-box anchor passes the gate.
+                for (int j = 0; j < A && !anyGated; j++) {
+                    int p = j;
+                    auto t = grid.loc(p);
+                    float stride = S / t.w, ax = (p % t.w + .5f) * stride, ay = (p / t.w + .5f) * stride;
+                    float dx = ax - o.x, dy = ay - o.y, u = cosf(o.angle) * dx + sinf(o.angle) * dy,
+                          v = cosf(o.angle) * dy - sinf(o.angle) * dx;
+                    if (fabsf(u) >= .5f * (o.w < 8 ? 16 : o.w) || fabsf(v) >= .5f * (o.h < 8 ? 16 : o.h))
+                        continue;
+                    anyGated = (side >= 2 * stride || stride <= sMin) && (side <= 12 * stride || stride >= sMax);
+                }
+            }
             for (int j = 0; j < A; j++) {
                 int p = j;
                 auto t = grid.loc(p);
@@ -30,8 +53,10 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 Box a = boxes[o.b * A + j], b = boxOf(o);
                 float overlap = rot ? probiou(a, b) : fmaxf(0, iou(a, b, true));
                 if (pose && R == 1) {
-                    float side = sqrtf(o.w * o.h);
-                    if ((stride > 8 && side < 2 * stride) || (stride < 32 && side > 12 * stride))
+                    // level_range (2, 12) gate with finest/coarsest openness; an in-box anchor is skipped only
+                    // when the gate is active for this gt (anyGated) and it falls outside the size band.
+                    if (anyGated &&
+                        !((side >= 2 * stride || stride <= sMin) && (side <= 12 * stride || stride >= sMax)))
                         continue;
                     float sigmas[] = {.026f, .025f, .025f, .035f, .035f, .079f, .079f, .072f, .072f,
                                       .062f, .062f, .107f, .107f, .087f, .087f, .089f, .089f};

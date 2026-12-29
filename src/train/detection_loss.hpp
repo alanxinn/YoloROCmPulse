@@ -43,7 +43,9 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                             float sigma = nk == 17 ? sigmas[k] : 1.f / nk;
                             float a = ax + stride * t.x[off] - o.pts[k * 3],
                                   b = ay + stride * t.x[off + t.hw()] - o.pts[k * 3 + 1];
-                            oks += expf(-(a * a + b * b) / (8 * sq(sigma) * o.w * o.h + 1e-6f));
+                            // 0.53 area factor as in upstream tal.py PoseTaskAlignedAssigner ("as in PoseValidator",
+                            // from xtcocoapi); the loss side below keeps the raw area, matching upstream KeypointLoss.
+                            oks += expf(-(a * a + b * b) / (8 * sq(sigma) * (0.53f * o.w * o.h) + 1e-6f));
                             vis++;
                         }
                     if (vis)

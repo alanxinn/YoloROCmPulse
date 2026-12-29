@@ -185,7 +185,8 @@ struct Metrics {
                                 float u = extras[level][off], w = extras[level][off + t.hw()];
                                 float ex = (j % t.w + (R == 1 ? u + .5f : 2 * u)) * stride - o.pts[k * 3],
                                       ey = (j / t.w + (R == 1 ? w + .5f : 2 * w)) * stride - o.pts[k * 3 + 1];
-                                v += expf(-(ex * ex + ey * ey) / (8 * s * s * o.w * o.h + 1e-8f));
+                                // 0.53 area factor as in upstream pose val.py (xtcocoapi), so OKS matches PoseValidator.
+                                v += expf(-(ex * ex + ey * ey) / (8 * s * s * (0.53f * o.w * o.h) + 1e-8f));
                                 n++;
                             }
                         overlap = v / max(n, 1);

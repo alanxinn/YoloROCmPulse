@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | 1 | §4.2 默认 lr 调度：`cos_lr` 默认对齐上游 `False` + 回改 `upstream-alignment.md` 第 21 行 | ✅ 已修复并验证（2026-12-29） |
 | 2 | §1.2 TAL 候选选择：全局 topk + `count==1` 去重（冲突 anchor 丢弃） | ✅ 已核实无需修改（2026-12-29，原描述为误读，见 §1.2） |
-| 3 | §6.5/§1.4 Pose OKS 面积因子 0.53（assigner + metrics 两处） | ⬜ 待处理 |
+| 3 | §6.5/§1.4 Pose OKS 面积因子 0.53（assigner + metrics 两处） | ✅ 已修复并验证（2026-12-29，见 §1.4/§6.5） |
 | 4 | §6.5 Seg 指标评估范围：全图 mask_iou 代替仅框内统计 | ⬜ 待处理 |
 | 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ⬜ 待处理 |
 | 6 | §1.3 widen_thin_boxes / min_stride 门控 | ⬜ 待处理 |
@@ -74,10 +74,9 @@
   - 本地：硬编码 `(stride > 8 && side < 2*stride) || (stride < 32 && side > 12*stride)`，其中 `side = sqrt(w*h)`。
   - 影响：门控条件不同（上游是连续比例 + 边界开放 + 空回退；本地是离散阈值 + 无回退），关键点点位分配可能不同。
 
-- 🔴 **OKS 面积因子（仅 assigner）**
-  - 上游 `PoseTaskAlignedAssigner`：OKS 的 area = `box_area * 0.53`（`tal.py:449`，注释 "as in PoseValidator"）。
-  - 本地 assigner：`o.w * o.h`（无 0.53 因子，`detection_loss.hpp:46`）。
-  - 影响：分配阶段的 alignment metric（OKS 值）不同，可能改变正样本选择；**损失函数侧两边都用原始面积，已对齐**（见 §3.1）。
+- ✅ **OKS 面积因子已修复（2026-12-29）**
+  - 上游 `PoseTaskAlignedAssigner`：OKS 的 area = `box_area * 0.53`（`tal.py:449`，注释 "as in PoseValidator"，来自 xtcocoapi）。
+  - 本地 assigner：已改为 `0.53f * o.w * o.h`（`detection_loss.hpp` OKS 累加处，附来源注释）；**损失函数侧保持原始面积**（`inv = 1/(8σ²·w·h + 1e-6)`），与上游 `KeypointLoss`（`loss.py:819` 用原始 area）一致，未改动（见 §3.1）。
 
 ### 1.5 Seg 标签分配
 
@@ -130,7 +129,7 @@
 - ✅ **kobj BCE**：上游 `BCEWithLogitsLoss` 对 `(n_pos, n_k)` 取 mean 后 ×`hyp.kobj`（`loss.py:754, 826-827`）；本地 `gain = kobj * norm / nk` 对全部 `(pos, k)` 求和 = 同均值 ×gain。等价。
 - ✅ **OKS 公式与坐标解码**：上游 `e = d / ((2σ)²(area+1e-9)*2)`，`area` 为**原始框面积**（`loss.py:819`，无 0.53 因子——0.53 只出现在 assigner，见 §1.4）；本地 `inv = 1/(8σ²·o.w·o.h + 1e-6)`。epsilon 量级差异可忽略。解码：上游 `2*x + (anchor-0.5)`（stride 单位，`loss.py:761-769`）≡ 本地 `ax + (2x-0.5)*stride`（像素，`detection_loss.hpp:253-255`）。
 - ✅ **sigma 选择**：上游 `kpt_shape == [17,3]` 用 OKS_SIGMA 表，否则 `ones(nkpt)/nkpt`（`loss.py:691-698`）；本地 `nk == 17` 用同一张 COCO 表（`.026, .025, .025, .035, .035, .079, .079, .072, .072, .062, .062, .107, .107, .087, .087, .089, .089`，`detection_loss.hpp:249-250`），否则 `1/nk`。实际等价。
-- 🟡 **assigner 侧 OKS 面积**：本地 assigner 用 `o.w*o.h`，上游 assigner 用 `box_area*0.53`（见 §1.4，🔴）。
+- ✅ **assigner 侧 OKS 面积已对齐**：本地 assigner 已改为 `box_area*0.53`（见 §1.4，2026-12-29 修复）；损失侧（本节上方）保持原始面积，与上游一致。
 
 ### 3.2 Seg（mask）
 
@@ -296,7 +295,7 @@
 
 ### 6.5 任务专属指标差异
 
-- 🔴 **Pose OKS 面积因子**：上游 `area = xyxy2xywh(bboxes)[:, 2:].prod(1) * 0.53`（`pose_val.py:145`，0.53 来自 xtcocoapi）；本地分母为裸框面积 `o.w*o.h`（`metrics.hpp:188`）。OKS = `exp(-d²/(2σ²·area·2))` 形式，缺 0.53 使分母偏大约 1.9 倍 → **本地 OKS 分数系统性偏高、pose mAP 与上游不可直接对比**。
+- ✅ **Pose OKS 面积因子已修复（2026-12-29）**：上游 `area = xyxy2xywh(bboxes)[:, 2:].prod(1) * 0.53`（`pose_val.py:145`，0.53 来自 xtcocoapi）；本地验证指标分母已改为 `0.53f * o.w * o.h`（`metrics.hpp` OKS 累加处，附来源注释）。修复后 pose smoke 验证 OKS_mAP50-95 由 0.90099 降至 0.612871（合成数据集 150 epoch 确定性配置），降幅与分母收紧 ~1.9 倍（1/0.53）的预期一致。
 - ✅ **OKS sigma**：本地 17 点 COCO sigma 表 + 非 17 点时 `1/nk` 均分（`metrics.hpp:179-184`）≡ 上游 `OKS_SIGMA` / `np.ones(nkpt)/nkpt`（`pose_val.py:73-78`）。
 - ✅ **隐藏关键点门控**：本地仅统计 `o.pts[3k+2] > 0` 的 GT 关键点（`metrics.hpp:182`）≡ 上游 `kpt_mask = kpt1[..., 2] != 0`（`metrics.py:270`）。
 - 🟡 **全隐藏框回退**：上游对「GT 关键点全部不可见」的框用 `bboxes` 展开回退（`metrics.py:271-276`、`pose_val.py:171-176`）——但该路径仅在 **COCO 导出**（`_coco_task_overlap`）使用，主验证路径 `_process_batch` 不传 `bboxes`；本地无此需求，主路径行为实际一致。
@@ -329,7 +328,7 @@
 
 1. ✅ **已修复（2026-12-29，见 §4.2）** **§4.2 默认 lr 调度**：上游 8.4.264 `default.yaml:33` 为 `cos_lr: False`（默认**线性**衰减），本地默认**余弦** one_cycle——默认训练日程不一致，直接影响所有未显式指定 `cos_lr` 的训练。⚠️ `upstream-alignment.md` 第 21 行称「`cos_lr` 默认 True、两者一致」，与 b068cee 不符，**需复核修正该记录**。
 2. ✅ **已核实无需修改（2026-12-29，见 §1.2）** **§1.2 TAL 候选选择**：经重读上游 `tal.py`（b068cee）确认原描述为误读——`count==1` 不是跨 GT 去重，而是丢弃无有效候选的 GT 行（无效 GT 的 topk 索引被填 0 导致计数=topk）；跨 GT 冲突由 `select_highest_overlaps` 按最大 IoU 解决，与本地 match 循环一致；「框内候选排序」与「全局 topk 再 AND 框内 mask」在零 metric 平局之外语义等价。**本地实现无需修改**（已补注释）。
-3. **§6.5 / §1.4 Pose OKS 面积因子**：assigner（`tal.py:449`）与 metrics（`pose_val.py:145`）两处上游均用 `box_area × 0.53`，本地两处均为裸 `w*h`——pose 分配与 pose mAP 均与上游不可直接对比（本地 OKS 系统性偏高）。
+3. ✅ **已修复（2026-12-29，见 §1.4/§6.5）** **§6.5 / §1.4 Pose OKS 面积因子**：assigner（`tal.py:449`）与 metrics（`pose_val.py:145`）两处上游均用 `box_area × 0.53`，本地两处均改为 `0.53 * w*h`（`detection_loss.hpp` / `metrics.hpp`）；损失侧保持原始面积不变（与上游 `KeypointLoss` 一致）。pose smoke 验证 OKS_mAP50-95 0.90099 → 0.612871，降幅符合预期。
 4. **§6.5 Seg 指标评估范围**：本地仅在预测框内统计 proto 激活（框外 GT 掩码全记 FN），上游 `mask_iou` 全图计算——seg mAP 系统性偏低。
 5. **§1.4 level_range 门控**：上游 `PoseTaskAlignedAssigner` 有 `(2.0, 12.0)` 层门控（空则回退），本地无。
 6. **§1.3 widen_thin_boxes**：上游按细长程度动态 widen，本地固定阈值。

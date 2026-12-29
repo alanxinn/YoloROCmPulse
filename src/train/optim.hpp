@@ -58,15 +58,16 @@ struct Optimizer {
             return -1;
         }
         steps++;
-        float rate = lr, b1 = momentum, b2 = .999f, c1 = 1 - powf(b1, steps), c2 = 1 - powf(b2, steps),
+        float b1 = momentum, b2 = .999f, c1 = 1 - powf(b1, steps), c2 = 1 - powf(b2, steps),
               f = inv * min(1.f, clip / (norm + 1e-8f)), ed = emaDecay * (1 - expf(-steps / 2000.f));
         bool adam = kind == "Adam" || kind == "AdamW", decoupled = kind == "AdamW";
         for (auto &[k, p] : g.params) {
             if (p.frozen)
                 continue;
             T t = p.t;
-            float wd = p.decay ? decay : 0, *m = p.m, *v = p.v, *e = p.ema;
-            bool mu = kind == "MuSGD" && p.dims.size() == 4;
+            float wd = p.decay ? decay : 0, *m = p.m, *v = p.v, *e = p.ema, rate = lr * p.lrScale;
+            // Upstream MuSGD applies muon to matrices with ndim in {2, 4} (optim/muon.py).
+            bool mu = kind == "MuSGD" && (p.dims.size() == 4 || p.dims.size() == 2);
             float *dir = mu ? muon(p, f) : nullptr;
             run(
                 t.size(), GPU_LAMBDA(int i) {

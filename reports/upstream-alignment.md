@@ -14,6 +14,10 @@
 | warmup 上限 | `min(warmup_epochs, epochs-1)*nb` | 相同 |
 | warmup 斜坡 | accumulate 1→acc0、momentum 0.8→mom 按迭代线性 | accumulate、momentum 已按迭代斜坡；lr 见下方“有意差异” |
 | MuSGD 混合比 | muon 分量 0.2、SGD 分量 1.0（`trainer.py` 中 MuSGD 分支） | 相同（原为 0.5/0.5，已改） |
+| MuSGD head boost | 最终 head 的 `cv3`/`one2one_cv3`（及 segment proto/semseg）参数 lr×3 | 相同（`Param.lrScale`，按 `Network::headIndex` 前缀匹配） |
+| MuSGD muon 适用维度 | ndim ∈ {2, 4} 的矩阵 | 相同（原仅 4D，已扩展 2D） |
+| AMP loss scale | GradScaler 默认 init_scale=65536、growth_interval=2000 | 相同（原 128/200，已改） |
+| 默认 lr 调度 | one_cycle（余弦 1→lrf） | 相同（`cos_lr` 默认 True；`cos_lr=False` 保留旧线性衰减） |
 | EMA | `decay*(1-exp(-step/2000))`，decay=.9999 | 原本一致 |
 | close_mosaic 默认 | 10 | 原本一致 |
 
@@ -27,8 +31,9 @@
 3. **AMP 溢出处理**：本地 fp16 溢出时降低 loss scale 并跳过该步（`optimizer.step` 返回 -1）；
    上游 OOM 时减半 batch 重试、NaN 时从 `last.pt` 重载 EMA。
 4. **参数组的 weight-decay 归属**：上游按参数名规则（bias、BN、logit_scale 不衰减）分组；
-   本地沿用 `Param.decay` 标志（仅随机初始化参数衰减），粒度较粗。
-5. **MuSGD head boost**：上游对最终 head 卷积 lr×3；本地未实现。
+   本地沿用 `Param.decay` 标志（仅随机初始化的 conv/linear 权重衰减，bias/BN 不衰减），
+   效果与上游分组一致，仅实现方式不同。
+5. **MuSGD head boost**：已移植（见上表）。
 
 ## 验证
 

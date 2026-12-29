@@ -21,4 +21,5 @@ struct Param {
     vector<int> dims;
     float *m = nullptr, *v = nullptr, *ema = nullptr;
     bool decay = false, frozen = false;
+    float lrScale = 1; // upstream MuSGD: lr*3 on head cv3/one2one_cv3 (trainer.py:1293)
 };

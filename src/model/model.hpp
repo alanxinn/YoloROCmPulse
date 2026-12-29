@@ -15,6 +15,7 @@ struct Network {
     bool e2e, legacy;
     float width, depth;
     int limit;
+    int headIndex = -1; // layer index of the head, for MuSGD head lr boost
     Network(Graph &g, Architecture &a, int classes, int points = 17, int dims = 3)
         : g(g), arch(a), nc(classes), nk(points), dim(dims), task(a.task), e2e(a.info.end2end),
           legacy(a.info.legacy) {
@@ -56,7 +57,10 @@ struct Network {
                 else if (set<Str>{"Classify", "Detect", "Pose", "Pose26", "Segment", "Segment26", "OBB",
                                   "OBB26", "SemanticSegment", "Depth"}
                              .contains(type))
-                    return head(xs, p, args);
+                    {
+                        headIndex = int(layers.size());
+                        return head(xs, p, args);
+                    }
                 else
                     layers.push_back(block(xs[0], p, type, scale(args[0].as<int>()), n, args));
             }

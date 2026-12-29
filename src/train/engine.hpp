@@ -144,6 +144,15 @@ struct Trainer {
         if (optimizer == "auto")
             optimizer = iterations > 10000 ? "MuSGD" : "AdamW";
         Optimizer opt(g, optimizer, a.flag("ema", true));
+        // Upstream MuSGD: lr*3 on head cv3/one2one_cv3 and segment proto params (trainer.py:1283-1293).
+        if (opt.kind == "MuSGD" && net.headIndex >= 0) {
+            Str hp = "model." + to_string(net.headIndex) + ".";
+            for (auto &[k, p] : g.params)
+                if (k.starts_with(hp) &&
+                    (k.find(".cv3.") != Str::npos || k.find(".one2one_cv3.") != Str::npos ||
+                     k.find(".proto.cv3.") != Str::npos || k.find(".proto.semseg.") != Str::npos))
+                    p.lrScale = 3;
+        }
         float mom = a.real("momentum", .937);
         opt.momentum = mom;
         opt.decay = a.real("weight_decay", .0005) * batch * ac / nbs; // upstream wd scaling
@@ -165,7 +174,7 @@ struct Trainer {
             require(bool(stream >> rng), "bad RNG in checkpoint");
         } else {
             state = {};
-            state.lossScale = precision == 16 ? 128 : 1;
+            state.lossScale = precision == 16 ? 65536 : 1; // upstream GradScaler init_scale=2^16
             state.model = arch.id;
             state.data = data;
             state.optimizer = opt.kind;
@@ -213,8 +222,9 @@ struct Trainer {
                 ds.mosaic = 0;
             float t = float(ep) / max(1, epochs - 1);
             loss.ratio = .8f - .7f * t;
+            // Upstream default schedule is one_cycle (cosine); cos_lr=False restores legacy linear decay.
             float lr = lr0 * (lrf + (1 - lrf) *
-                                    (a.flag("cos_lr") ? .5f * (1 + cosf(t * std::numbers::pi)) : 1 - t));
+                                    (a.flag("cos_lr", true) ? .5f * (1 + cosf(t * std::numbers::pi)) : 1 - t));
             int accum = 0;
             double trainLoss = 0, norm = 0;
             int positives = 0, updates = 0;
@@ -259,7 +269,7 @@ struct Trainer {
                     }
                     norm += gn;
                     updates++;
-                    if (precision == 16 && opt.steps % 200 == 0)
+                    if (precision == 16 && opt.steps % 2000 == 0) // upstream GradScaler growth_interval=2000
                         state.lossScale = min(65536.f, state.lossScale * 2);
                 }
             }

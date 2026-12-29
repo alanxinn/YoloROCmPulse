@@ -4,6 +4,7 @@
 #include "io/image.hpp"
 #include "io/yaml.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <sstream>
@@ -17,7 +18,7 @@ struct Object {
 };
 struct Batch {
     int n, S;
-    V pixels, dense, masks;
+    V pixels, dense, masks, owner;
     vector<Object> gt;
     T input(Graph &g) const {
         auto t = g.tensor(n, 3, S, S, false);
@@ -237,6 +238,8 @@ struct Dataset {
         out.pixels.resize(size_t(n) * 3 * S * S);
         out.dense.resize(task == "classify" ? n : (task == "semantic" || task == "depth" ? n * S * S : 0),
                          task == "semantic" ? 255 : 0);
+        if (task == "segment")
+            out.owner.resize(size_t(n) * (S / 4) * (S / 4));
         auto rand01 = [&]() { return std::generate_canonical<float, 24>(rng); };
         for (int b = 0; b < n; b++) {
             bool multi = task == "detect" || task == "segment" || task == "pose" || task == "obb";
@@ -251,6 +254,27 @@ struct Dataset {
                 cv::Mat second(S, S, CV_8UC3, cv::Scalar::all(114));
                 sample(list[rng() % list.size()], b, out, second, S, 0, 0, aug, rng);
                 cv::addWeighted(im, .5, second, .5, 0, im);
+            }
+            if (task == "segment") {
+                // Upstream overlap_mask=True default (cfg/default.yaml): a per-image index mask where the owner of a
+                // pixel is the smallest-area instance covering it (data/utils.py polygons2masks_overlap rasterizes
+                // in area-descending order so smaller instances overwrite larger ones; area there = rasterized
+                // pixel count). Values = global GT index + 1; built after mosaic/mixup so merged objects of this
+                // image all compete, mirroring upstream where Format runs on the final merged instances.
+                int mh = (S / 4) * (S / 4), off = b * mh;
+                vector<pair<int, float>> order;
+                for (int k = 0; k < int(out.gt.size()); k++)
+                    if (out.gt[k].b == b) {
+                        float area = 0;
+                        for (int p = 0; p < mh; p++)
+                            area += out.masks[k * mh + p] > 0;
+                        order.push_back({k, area});
+                    }
+                stable_sort(order.begin(), order.end(), [](auto &u, auto &v) { return u.second > v.second; });
+                for (auto &e : order)
+                    for (int p = 0; p < mh; p++)
+                        if (out.masks[e.first * mh + p] > 0)
+                            out.owner[off + p] = e.first + 1;
             }
             if (aug && (hsv_h || hsv_s || hsv_v)) {
                 cv::cvtColor(im, im, cv::COLOR_BGR2HSV);

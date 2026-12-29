@@ -22,7 +22,7 @@
 | 4 | §6.5 Seg 指标评估范围：全图 mask_iou 代替仅框内统计 | ✅ 已核实为误读并回改为精确对齐上游（2026-12-29，见 §6.5） |
 | 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ✅ 已修复并验证（2026-12-29，见 §1.4） |
 | 6 | §1.3 widen_thin_boxes / min_stride 门控 | ✅ 已修复并验证（2026-12-29，见 §1.3） |
-| 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ⬜ 待处理 |
+| 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ✅ 已修复并验证（2026-12-29，见 §3.2） |
 | 8 | §5.4 增强缺失：RandomPerspective（translate/scale）、CutMix、CopyPaste、flipud、bgr | ⬜ 待处理 |
 | 9 | §6.5 Classify fitness `(top1+top5)/2` | ⬜ 待处理 |
 | 10 | §4.7 freeze 列表/模块名语法 + §4.8 robustness（NaN 重试 / OOM 减半 / final_eval） | ⬜ 待处理 |
@@ -134,10 +134,13 @@
 
 ### 3.2 Seg（mask）
 
-- 🔴 **seg 损失聚合方式**
-  - 上游 `v8SegmentationLoss`：`crop_mask` 后 BCE `.mean()` / `marea`，逐 GT 求和后 `/ fg_mask.sum()`；loss_names 含 `sem_loss`，seg gain = `hyp.box`；另有 `overlap_mask` 索引 mask 模式与语义 BCE+Dice 分支。
-  - 本地：seg 损失用 box 矩形门控，gain = `bg*16/(max(w*h,16)*sum[1])`；**无 overlap_mask 模式**；语义分割在 `loss.hpp` 单独处理。
-  - 影响：聚合分母与门控不同；缺少 overlap_mask 与语义分支。
+- ✅ **seg 损失聚合、crop_mask 边界、marea 归一化与 overlap_mask 已修复（2026-12-29）**
+  - **聚合等价性**：上游 `v8SegmentationLoss.calculate_segmentation_loss`（`loss.py`，b068cee）：pred_mask = coef@proto → BCE(logits, none) → `crop_mask(pred_mask, mxyxy)` → `.mean(dim=(1,2)) / marea`（marea = 归一化框面积 `(w/imgsz)*(h/imgsz)`，**无 clamp**）→ 对正样本 anchor 求和 → `/ fg_mask.sum()`，再 `loss[1] *= hyp.box`（7.5）。每 anchor 损失 = `box_gain * Σ_框内BCE / (H_mask·W_mask) / marea / npos`；代入 `marea = w·h/S²`、`H_mask·W_mask = (S/4)²` 得 `= box_gain · (S²/H_mask) · Σ BCE / (w·h·npos)`，而 `S²/H_mask = 16`，与本地形式完全一致。本地（`detection_loss.hpp` seg 分支）已改为 `f = gain * float(S)*S / H / (o.w*o.h * fmaxf(sum[1],1))`：分子以 `S²/H` 写出（stride-4 proto 下恒等于 16，精确且不再硬编码），旧 `max(w*h, 16)` clamp 按上游移除。
+  - **退化框保护**（唯一有意的数值偏差）：本地表标注允许零面积框（`data.hpp` `require(o.w >= 0 ...)`），上游 marea=0 会除出 inf/NaN；本地 `o.w*o.h <= 0` 时直接贡献 0。
+  - **crop_mask 边界**：上游 `crop_mask`（`ops.py`）保留 `col >= x1m && col < x2m`、`row >= y1m && row < y2m` 的 mask 像素（远边严格 `<`），`mxyxy = box_px/imgsz * mask_dims`，用**原始（未加宽）GT 框**（Task 6 的 widen 仅作用于 assigner）。旧本地门控 `|4·col − o.x| <= o.w/2` 会保留 `4·col == x2` 的像素（远边 `<=`），且硬编码 scale 4；两处（seg 损失与 maskRank 打分，`detection_loss.hpp`）均已改为 mask 索引空间严格比较 `col < x1m || col >= x2m || row < y1m || row >= y2m`，边界由 `proto.w/S`、`proto.h/S` 换算。maskRank 路径对 yolo11n-seg（R=16）不激活，仅为一致性同步修改。
+  - **overlap_mask（上游默认 True，`cfg/default.yaml`）：已实现**。上游 `polygons2masks_overlap`（`data/utils.py`）：area = 栅格化 mask 的像素数（`cv2.countNonZero`），按 area 降序填充（小实例后写入、覆盖大实例 → 像素 owner = 覆盖它的最小面积实例），且 instances 按同一排序重排使 mask 值 `i+1` = 排序后位置。本地：`data.hpp batch()` 在 mosaic/mixup 合并**之后**为每个输出图像构建 `owner` 缓冲（n×(S/4)²，值 = 全局 GT 索引 + 1）：取该图全部对象、以其 mask 行栅格化像素数为 area、`stable_sort` 降序后依次填充（与上游合并后由 Format 统一建 overlap mask 的时机一致；area 并列时上游 argsort 顺序不定，本地用稳定序）。损失侧（seg 分支与 maskRank 打分）改用 `truth = (owner[b*H+p] == m+1)`；per-object 二值 mask 保留不变（metrics 依赖，见 §6.5）。栅格化差异说明：上游全分辨率 fillPoly 后 resize 降采样，本地直接以 S/4 分辨率 fillPoly（既有差异，非本次引入）；owner 基于本地栅格结果构建，与本地 mask 自洽。
+  - **sem_loss / DDP 零和 hack：N/A**。上游该分支仅当模型输出语义头（proto 为 tuple）时激活（BCEDiceLoss(0.5,0.5)，gain hyp.box）；`loss[1].add_((proto*0).sum()+...)` 是 DDP 未用梯度 hack。本地实例 seg 模型的 proto 无语义头，无对应场景；`dense_losses.hpp` 的 dense/semantic 分支为自研独立特性（§3.4），不在本对齐范围。
+  - **验证**：seg smoke（imgsz=64，1 epoch，batch=2）train_loss 41.9086 → 38.4661，val_loss 5.98308 → 5.49828，无 NaN。变化符合预期：smoke GT 框（24×20 px，x∈[11,35]，y∈[8,28]）旧门控保留 mask 行 2..7，上游语义（远边严格 `<`，y2m=7）去掉第 7 行 → 框内像素 36→30，seg 损失相应下降；marea clamp（area=480>16）本就不活跃。单对象数据集上 owner ≡ per-object 二值 mask：临时置 owner=nullptr（回退 masks 路径）重跑得逐位一致结果（38.4661/5.49828）。pose smoke（12.9622/11.8483）与修复前逐位一致，共享代码无回归；ctest 通过。
 
 ### 3.3 OBB
 

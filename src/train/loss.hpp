@@ -22,7 +22,7 @@ struct Loss {
     void semantic(T t, float *target, int S, float *loss, float factor, bool dice);
     void depthLoss(T x, float *labels, int S, float *loss);
     void branch(const vector<T> &xs, const Predictions &pred, const Batch &batch, Object *gt, float *masks,
-                float *loss, bool one, float factor);
+                float *owner, float *loss, bool one, float factor);
     T flowLayer(T x, Str name, int out, int activation);
     void rle(Grid grid, Object *gt, float *match, float *ids, float *scores, int M, int K, int nk, int dim,
              float *loss, float factor);
@@ -44,10 +44,10 @@ struct Loss {
                 gt = (Object *)g.tmp.alloc(size_t(M) * sizeof(Object) / 4);
                 gpu::uploadBytes(gt, batch.gt.data(), M * sizeof(Object));
             }
-            float *masks = upload(batch.masks);
-            branch(p.many, p, batch, gt, masks, loss, false, p.one.empty() ? 1 : ratio);
+            float *masks = upload(batch.masks), *owner = upload(batch.owner);
+            branch(p.many, p, batch, gt, masks, owner, loss, false, p.one.empty() ? 1 : ratio);
             if (!p.one.empty())
-                branch(p.one, p, batch, gt, masks, loss, true, 1 - ratio);
+                branch(p.one, p, batch, gt, masks, owner, loss, true, 1 - ratio);
             if (p.aux.x) {
                 T x = p.aux;
                 float gain = scale;

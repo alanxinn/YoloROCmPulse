@@ -1,7 +1,7 @@
 #pragma once
 
 inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Batch &batch, Object *gt,
-                         float *masks, float *loss, bool one, float factor) {
+                         float *masks, float *owner, float *loss, bool one, float factor) {
     int S = batch.S, B = batch.n, M = batch.gt.size(), C = data.nc, R = pred.one.empty() ? 16 : 1;
     bool rot = data.task == "obb", pose = data.task == "pose", seg = data.task == "segment";
     int A = xs[0].hw() + xs[1].hw() + xs[2].hw(), N = B * A, K = one ? 1 : 10, nk = data.nk, dim = data.dim;
@@ -146,13 +146,18 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                     return;
                 auto &o = gt[m];
                 int b = o.b;
-                if (fabsf(4 * (p % proto.w) - o.x) > o.w / 2 || fabsf(4 * (p / proto.w) - o.y) > o.h / 2)
+                // Upstream crop_mask boundary (utils/ops.py): keep mask pixels with col >= x1m && col < x2m
+                // (strict far edge), box in mask coords, original (un-widened) GT box.
+                int col = p % proto.w, row = p / proto.w;
+                float x1m = (o.x - o.w * .5f) * proto.w / S, x2m = (o.x + o.w * .5f) * proto.w / S,
+                      y1m = (o.y - o.h * .5f) * proto.h / S, y2m = (o.y + o.h * .5f) * proto.h / S;
+                if (col < x1m || col >= x2m || row < y1m || row >= y2m)
                     return;
                 auto t = grid.loc(j);
                 float logit = 0;
                 for (int k = 0; k < 32; k++)
                     logit += t.x[t.at(b, 4 * R + C + k, j)] * proto.x[proto.at(b, k, p)];
-                float truth = masks[m * H + p], v = sig(logit);
+                float truth = owner ? float(owner[b * H + p] == m + 1) : masks[m * H + p], v = sig(logit);
                 gpu::addAtomic(mi + 2 * l, v * truth);
                 gpu::addAtomic(mi + 2 * l + 1, v + truth - v * truth);
             });
@@ -325,16 +330,27 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
             M * K * H, GPU_LAMBDA(int idx) {
                 int l = idx / H, p = idx % H, m = l / K, j = ids[l], b = gt[m].b;
                 auto &o = gt[m];
-                if (scores[l] <= 0 || match[b * A + j] != m)
+                // o.w*o.h <= 0: numerical guard; upstream divides by marea (no clamp) and would produce inf, but
+                // local labels permit zero-area boxes (data.hpp require(o.w >= 0 ...)), so contribute 0 instead.
+                if (scores[l] <= 0 || match[b * A + j] != m || o.w * o.h <= 0)
                     return;
-                float x = 4 * (p % proto.w), y = 4 * (p / proto.w);
-                if (fabsf(x - o.x) > o.w / 2 || fabsf(y - o.y) > o.h / 2)
+                // Upstream crop_mask boundary (utils/ops.py): keep mask pixels with col >= x1m && col < x2m
+                // (strict far edge), box in mask coords, original (un-widened) GT box.
+                int col = p % proto.w, row = p / proto.w;
+                float x1m = (o.x - o.w * .5f) * proto.w / S, x2m = (o.x + o.w * .5f) * proto.w / S,
+                      y1m = (o.y - o.h * .5f) * proto.h / S, y2m = (o.y + o.h * .5f) * proto.h / S;
+                if (col < x1m || col >= x2m || row < y1m || row >= y2m)
                     return;
                 T t = grid.loc(j);
                 float v = 0;
                 for (int k = 0; k < 32; k++)
                     v += t.x[t.at(b, 4 * R + C + k, j)] * proto.x[proto.at(b, k, p)];
-                float truth = masks[m * H + p], f = gain * 16 / (fmaxf(o.w * o.h, 16) * fmaxf(sum[1], 1));
+                // Upstream overlap_mask GT (data/utils.py polygons2masks_overlap) when available, else the
+                // per-object binary mask (overlap_mask=False semantics).
+                float truth = owner ? float(owner[b * H + p] == m + 1) : masks[m * H + p];
+                // Upstream: mean(in-box BCE) / marea with marea = normalized box area (no clamp), summed over
+                // anchors and divided by npos, gain = hyp.box. S*S/H = S^2/proto.hw() = 16 for stride-4 proto.
+                float f = gain * float(S) * S / H / (o.w * o.h * fmaxf(sum[1], 1));
                 gpu::addAtomic(loss, f * bce(v, truth));
                 if (t.g) {
                     float d = f * mul * (sig(v) - truth);

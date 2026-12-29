@@ -8,6 +8,7 @@
 | 项目 | 上游行为 | 本地实现 |
 |------|----------|----------|
 | 优化器自动选择 | `iterations = ceil(nb/max(batch,nbs))*epochs`；`>10000` 选 MuSGD（lr0=.01, momentum=.9），否则 AdamW | 相同（`engine.hpp` build 段） |
+| auto 模式 momentum | auto 时强制 `momentum=0.9`（覆盖 args 默认 0.937） | 相同（显式 `momentum` 仍生效） |
 | AdamW 默认学习率 | 未指定 `lr0` 时 `lr_fit = round(0.002*5/(4+nc), 6)` | 相同 |
 | accumulate | `max(round(nbs/batch),1)`，上限 `len(train_loader)*epochs` | 相同（用户显式指定 `accumulate` 时不再截断） |
 | weight_decay 缩放 | `wd *= batch*accumulate/nbs` | 相同 |

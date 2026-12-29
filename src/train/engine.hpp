@@ -140,8 +140,9 @@ struct Trainer {
         ac = a.v.contains("accumulate") ? ac : max(1, min(ac, nb * epochs));
         // Upstream build_optimizer auto rule: MuSGD when iterations>10000, else AdamW with lr_fit.
         Str optimizer = a.get("optimizer", resume ? state.optimizer : "auto");
+        bool autoOpt = optimizer == "auto";
         int iterations = (nb + max(batch, nbs) - 1) / max(batch, nbs) * epochs;
-        if (optimizer == "auto")
+        if (autoOpt)
             optimizer = iterations > 10000 ? "MuSGD" : "AdamW";
         Optimizer opt(g, optimizer, a.flag("ema", true));
         // Upstream MuSGD: lr*3 on head cv3/one2one_cv3 and segment proto params (trainer.py:1283-1293).
@@ -153,7 +154,9 @@ struct Trainer {
                      k.find(".proto.cv3.") != Str::npos || k.find(".proto.semseg.") != Str::npos))
                     p.lrScale = 3;
         }
-        float mom = a.real("momentum", .937);
+        // Upstream auto rule forces momentum=0.9; explicit optimizer keeps args default 0.937.
+        float mom = a.v.contains("momentum") ? a.real("momentum", .937)
+                                             : autoOpt ? .9f : .937f;
         opt.momentum = mom;
         opt.decay = a.real("weight_decay", .0005) * batch * ac / nbs; // upstream wd scaling
         opt.clip = a.real("clip", 10);

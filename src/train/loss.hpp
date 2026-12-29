@@ -66,7 +66,10 @@ struct Loss {
             }
         }
         auto v = readgpu(loss, 2);
-        require(std::isfinite(v[0]), "loss is not finite");
+        // Upstream detects non-finite loss via _handle_nan_recovery (trainer.py:1144); signal it
+        // recoverably instead of a hard error so the trainer can retry the epoch from last.ckpt.
+        if (!std::isfinite(v[0]))
+            throw NonfiniteLoss("loss is not finite");
         return {v[0], int(v[1])};
     }
 };

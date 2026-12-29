@@ -135,12 +135,50 @@ struct Trainer {
             validate();
             return;
         }
-        int freeze = a.integer("freeze", 0);
+        // Upstream freeze (trainer.py:386-414): int N freezes layer indices 0..N-1; a list's
+        // elements become match patterns "model.<x>." tested as substrings of parameter names
+        // (e.g. 23.cv2 freezes the head's cv2 branch). A comma-free numeric value keeps the
+        // integer form (bit-identical behavior); comma lists / name patterns take the list path.
         // Note: upstream always freezes .dfl too; local nets have no DFL conv (16 bins inline in
         // the head's dfl projection), so there is no equivalent layer to freeze here.
+        Str freezeArg = a.get("freeze", "0");
+        int frozen = 0;
+        auto isIndex = [](const Str &s) { return s.find_first_not_of("0123456789") == Str::npos; };
+        if (isIndex(freezeArg)) {
+            int freeze = a.integer("freeze", 0);
+            for (auto &[k, p] : g.params)
+                if (stoi(k.substr(6)) < freeze) {
+                    p.frozen = true;
+                    frozen++;
+                }
+        } else {
+            size_t pos = 0;
+            while (true) {
+                auto comma = freezeArg.find(',', pos);
+                Str x = freezeArg.substr(pos, comma == Str::npos ? Str::npos : comma - pos);
+                if (!x.empty()) {
+                    Str pat = "model." + x + ".";
+                    for (auto &[k, p] : g.params)
+                        if (!p.frozen && (isIndex(x) ? k.starts_with(pat)
+                                                     : k.find(pat) != Str::npos)) {
+                            p.frozen = true;
+                            frozen++;
+                        }
+                }
+                if (comma == Str::npos)
+                    break;
+                pos = comma + 1;
+            }
+        }
+        // Upstream raises if nothing is left trainable (trainer.py:414-418).
+        bool trainable = false;
         for (auto &[k, p] : g.params)
-            if (stoi(k.substr(6)) < freeze)
-                p.frozen = true;
+            if (p.t.g && !p.frozen)
+                trainable = true;
+        require(trainable, "freeze froze the entire model with no trainable parameters left. "
+                           "Reduce 'freeze' or pass a list of specific layer indices.");
+        if (frozen)
+            cout << "freeze=" << freezeArg << " froze " << frozen << " params" << endl;
         int nb = (ds.train.size() + batch - 1) / batch,
             nbs = max(1, a.integer("nbs", 64)),
             ac = max(1, (int)llround(a.integer("nbs", 64) / float(batch))),
@@ -226,109 +264,140 @@ struct Trainer {
         if (csv.tellp() == 0)
             csv << "epoch,steps,lr,train_loss,val_loss," << Metrics(ds).label()
                 << ",grad_norm,positives,seconds,used_MiB" << endl;
+        // NaN recovery retry (upstream trainer.py:1144 _handle_nan_recovery): a non-finite
+        // loss/gradient throws NonfiniteLoss; reload last.ckpt (weights+EMA+optimizer) and
+        // retry the same epoch, max 3 attempts; first epoch / missing ckpt cannot recover.
+        int nanAttempts = 0, startEpoch = state.epoch;
         for (int ep = state.epoch; ep < epochs; ep++) {
-            auto started = std::chrono::steady_clock::now();
-            ds.train = sortedTrain;
-            std::shuffle(ds.train.begin(), ds.train.end(), rng);
-            if (epochs - ep <= a.integer("close_mosaic", 10))
-                ds.mosaic = 0;
-            float t = float(ep) / max(1, epochs - 1);
-            loss.ratio = .8f - .7f * t;
-            // Upstream 8.4.264 default is cos_lr=False: linear decay max(1-x/epochs,0)*(1-lrf)+lrf
-            // (trainer.py _setup_scheduler); cos_lr=True switches to one_cycle cosine 1->lrf.
-            float decay = a.flag("cos_lr", false) ? .5f * (1 + cosf(t * std::numbers::pi))
-                                                  : max(1.f - float(ep) / epochs, 0.f);
-            float lr = lr0 * (lrf + (1 - lrf) * decay);
-            int accum = 0;
-            double trainLoss = 0, norm = 0;
-            int positives = 0, updates = 0;
-            auto lastPrint = started;
-            g.precision = precision;
-            g.zero();
-            for (int i = 0; i < nb; i++) {
-                int pos = i * batch;
-                auto b = ds.batch(ds.train, pos, batch, S, a.flag("augment", true), rng);
-                g.begin(true);
-                loss.scale = opt.scale = state.lossScale;
-                auto p = net.forward(b.input(g));
-                auto report = loss.compute(p, b);
-                trainLoss += report.value * b.n;
-                positives += report.positives;
-                g.back();
-                auto now = std::chrono::steady_clock::now();
-                if (!i || now - lastPrint > std::chrono::seconds(45) || i + 1 == nb) {
-                    syncGPU();
-                    now = std::chrono::steady_clock::now();
-                    const auto used = gpu::usedMiB();
-                    double secs = std::chrono::duration<double>(now - started).count();
-                    cout << "train epoch=" << ep + 1 << "/" << epochs << " batch=" << i + 1 << "/" << nb
-                         << " images=" << pos + b.n << "/" << ds.train.size() << " loss=" << trainLoss / (pos + b.n)
-                         << " images/s=" << (pos + b.n) / secs << " used_MiB=" << used << endl;
-                    lastPrint = now;
-                }
-                accum++;
-                // Upstream warmup ramps: accumulate 1->ac and momentum warmup_momentum(.8)->mom.
-                float wp = warm > 0 ? min(1.f, float(ep * nb + i + 1) / warm) : 1.f;
-                opt.momentum = .8f + (mom - .8f) * wp;
-                int effAc = max(1, (int)ceil(wp * ac));
-                if (accum == effAc || i + 1 == nb) {
-                    // Local simplification: lr ramp instead of upstream per-group bias_lr ramp.
-                    opt.lr = lr * min(1.f, float(ep * nb + i + 1) / max(1.f, warm));
-                    float gn = opt.step(accum);
-                    accum = 0;
-                    if (gn < 0) {
-                        state.lossScale = max(1.f, state.lossScale / 2);
-                        cerr << "AMP overflow, step skipped, scale=" << state.lossScale << endl;
-                        continue;
+            bool patienceStop = false;
+            for (;;) {
+                try {
+                    auto started = std::chrono::steady_clock::now();
+                    ds.train = sortedTrain;
+                    std::shuffle(ds.train.begin(), ds.train.end(), rng);
+                    if (epochs - ep <= a.integer("close_mosaic", 10))
+                        ds.mosaic = 0;
+                    float t = float(ep) / max(1, epochs - 1);
+                    loss.ratio = .8f - .7f * t;
+                    // Upstream 8.4.264 default is cos_lr=False: linear decay max(1-x/epochs,0)*(1-lrf)+lrf
+                    // (trainer.py _setup_scheduler); cos_lr=True switches to one_cycle cosine 1->lrf.
+                    float decay = a.flag("cos_lr", false) ? .5f * (1 + cosf(t * std::numbers::pi))
+                                                          : max(1.f - float(ep) / epochs, 0.f);
+                    float lr = lr0 * (lrf + (1 - lrf) * decay);
+                    int accum = 0;
+                    double trainLoss = 0, norm = 0;
+                    int positives = 0, updates = 0;
+                    auto lastPrint = started;
+                    g.precision = precision;
+                    g.zero();
+                    for (int i = 0; i < nb; i++) {
+                        int pos = i * batch;
+                        auto b = ds.batch(ds.train, pos, batch, S, a.flag("augment", true), rng);
+                        g.begin(true);
+                        loss.scale = opt.scale = state.lossScale;
+                        auto p = net.forward(b.input(g));
+                        auto report = loss.compute(p, b);
+                        trainLoss += report.value * b.n;
+                        positives += report.positives;
+                        g.back();
+                        auto now = std::chrono::steady_clock::now();
+                        if (!i || now - lastPrint > std::chrono::seconds(45) || i + 1 == nb) {
+                            syncGPU();
+                            now = std::chrono::steady_clock::now();
+                            const auto used = gpu::usedMiB();
+                            double secs = std::chrono::duration<double>(now - started).count();
+                            cout << "train epoch=" << ep + 1 << "/" << epochs << " batch=" << i + 1 << "/" << nb
+                                 << " images=" << pos + b.n << "/" << ds.train.size() << " loss=" << trainLoss / (pos + b.n)
+                                 << " images/s=" << (pos + b.n) / secs << " used_MiB=" << used << endl;
+                            lastPrint = now;
+                        }
+                        accum++;
+                        // Upstream warmup ramps: accumulate 1->ac and momentum warmup_momentum(.8)->mom.
+                        float wp = warm > 0 ? min(1.f, float(ep * nb + i + 1) / warm) : 1.f;
+                        opt.momentum = .8f + (mom - .8f) * wp;
+                        int effAc = max(1, (int)ceil(wp * ac));
+                        if (accum == effAc || i + 1 == nb) {
+                            // Local simplification: lr ramp instead of upstream per-group bias_lr ramp.
+                            opt.lr = lr * min(1.f, float(ep * nb + i + 1) / max(1.f, warm));
+                            float gn = opt.step(accum);
+                            accum = 0;
+                            if (gn < 0) {
+                                state.lossScale = max(1.f, state.lossScale / 2);
+                                cerr << "AMP overflow, step skipped, scale=" << state.lossScale << endl;
+                                continue;
+                            }
+                            norm += gn;
+                            updates++;
+                            if (precision == 16 && opt.steps % 2000 == 0) // upstream GradScaler growth_interval=2000
+                                state.lossScale = min(65536.f, state.lossScale * 2);
+                        }
                     }
-                    norm += gn;
-                    updates++;
-                    if (precision == 16 && opt.steps % 2000 == 0) // upstream GradScaler growth_interval=2000
-                        state.lossScale = min(65536.f, state.lossScale * 2);
+                    syncGPU();
+                    require(updates > 0, "no successful update");
+                    trainLoss /= ds.train.size();
+                    norm /= updates;
+                    cout << "epoch " << ep + 1 << "/" << epochs << " train_loss=" << trainLoss
+                         << " grad_norm=" << norm << " steps=" << opt.steps << " positives=" << positives << endl;
+                    pair<double, double> stats = {trainLoss, 0};
+                    if (val) {
+                        opt.swapEMA();
+                        stats = validate();
+                        opt.swapEMA();
+                    }
+                    float fitness = val ? (task == "depth" ? stats.second : -stats.second) : trainLoss;
+                    bool improved = fitness < state.best;
+                    if (improved) {
+                        state.best = fitness;
+                        state.stale = 0;
+                    } else
+                        state.stale++;
+                    state.steps = opt.steps;
+                    state.epoch = ep + 1;
+                    std::ostringstream rr;
+                    rr << rng;
+                    state.rng = rr.str();
+                    if (save) {
+                        auto wd = dir / "weights";
+                        checkpoint::save(wd / "last.ckpt", g, state, true);
+                        if (improved)
+                            checkpoint::save(wd / "best.safetensors", g, state, false);
+                        if (period > 0 && state.epoch % period == 0)
+                            checkpoint::save(wd / ("epoch" + to_string(state.epoch) + ".ckpt"), g, state, true);
+                    }
+                    const auto used = gpu::usedMiB();
+                    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                    csv << ep + 1 << "," << opt.steps << "," << opt.lr << "," << trainLoss << ",";
+                    if (val)
+                        csv << stats.first;
+                    csv << ",";
+                    if (val)
+                        csv << stats.second;
+                    csv << "," << norm << "," << positives << "," << secs << "," << used << endl;
+                    if (patience > 0 && state.stale >= patience)
+                        patienceStop = true;
+                    nanAttempts = 0;
+                    break;
+                } catch (const NonfiniteLoss &e) {
+                    // Upstream: reload last.ckpt (EMA weights + optimizer state + best_fitness)
+                    // and retry the same epoch; stale gradients are cleared by g.zero() at the
+                    // top of the retried epoch. First epoch or missing checkpoint: rethrow.
+                    fs::path lastPath = dir / "weights" / "last.ckpt";
+                    if (ep == startEpoch || !fs::exists(lastPath)) {
+                        cerr << e.what() << " detected but cannot recover from last.ckpt"
+                             << (ep == startEpoch ? " (first epoch)" : " (checkpoint missing)") << endl;
+                        throw;
+                    }
+                    if (++nanAttempts > 3)
+                        throw runtime_error("training failed: loss stayed non-finite after 3 recovery attempts");
+                    cerr << e.what() << " detected (attempt " << nanAttempts << "/3), retrying epoch " << ep + 1
+                         << " from last.ckpt..." << endl;
+                    state = checkpoint::load(lastPath, &g, true);
+                    opt.steps = state.steps;
+                    std::istringstream rs(state.rng);
+                    require(bool(rs >> rng), "bad RNG in checkpoint");
                 }
             }
-            syncGPU();
-            require(updates > 0, "no successful update");
-            trainLoss /= ds.train.size();
-            norm /= updates;
-            cout << "epoch " << ep + 1 << "/" << epochs << " train_loss=" << trainLoss
-                 << " grad_norm=" << norm << " steps=" << opt.steps << " positives=" << positives << endl;
-            pair<double, double> stats = {trainLoss, 0};
-            if (val) {
-                opt.swapEMA();
-                stats = validate();
-                opt.swapEMA();
-            }
-            float fitness = val ? (task == "depth" ? stats.second : -stats.second) : trainLoss;
-            bool improved = fitness < state.best;
-            if (improved) {
-                state.best = fitness;
-                state.stale = 0;
-            } else
-                state.stale++;
-            state.steps = opt.steps;
-            state.epoch = ep + 1;
-            std::ostringstream rr;
-            rr << rng;
-            state.rng = rr.str();
-            if (save) {
-                auto wd = dir / "weights";
-                checkpoint::save(wd / "last.ckpt", g, state, true);
-                if (improved)
-                    checkpoint::save(wd / "best.safetensors", g, state, false);
-                if (period > 0 && state.epoch % period == 0)
-                    checkpoint::save(wd / ("epoch" + to_string(state.epoch) + ".ckpt"), g, state, true);
-            }
-            const auto used = gpu::usedMiB();
-            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-            csv << ep + 1 << "," << opt.steps << "," << opt.lr << "," << trainLoss << ",";
-            if (val)
-                csv << stats.first;
-            csv << ",";
-            if (val)
-                csv << stats.second;
-            csv << "," << norm << "," << positives << "," << secs << "," << used << endl;
-            if (patience > 0 && state.stale >= patience)
+            if (patienceStop)
                 break;
         }
     }

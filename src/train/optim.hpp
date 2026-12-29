@@ -53,7 +53,7 @@ struct Optimizer {
         float norm = sqrtf(readgpu(stats, 1)[0]);
         if (!std::isfinite(norm)) {
             if (scale <= 1)
-                throw runtime_error("nonfinite gradients");
+                throw NonfiniteLoss("nonfinite gradients"); // trainer retries the epoch from last.ckpt
             g.zero();
             return -1;
         }

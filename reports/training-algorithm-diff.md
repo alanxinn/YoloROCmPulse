@@ -25,7 +25,7 @@
 | 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ✅ 已修复并验证（2026-12-29，见 §3.2） |
 | 8 | §5.4 增强缺失：RandomPerspective（translate/scale）、CutMix、CopyPaste、flipud、bgr | ✅ 已修复并验证（2026-12-29，见 §5.4；CutMix/CopyPaste 为有意偏差） |
 | 9 | §6.5 Classify fitness `(top1+top5)/2` | ✅ 已修复并验证（2026-12-29，见 §6.5） |
-| 10 | §4.7 freeze 列表/模块名语法 + §4.8 robustness（NaN 重试 / OOM 减半 / final_eval） | ⬜ 待处理 |
+| 10 | §4.7 freeze 列表/模块名语法 + §4.8 robustness（NaN 重试 / OOM 减半 / final_eval） | ✅ 已修复并验证（2026-12-29，见 §4.7/§4.8；OOM 减半与 final_eval 为有意偏差） |
 
 状态标记：⬜ 待处理 / 🔧 进行中 / ✅ 已修复并验证 / ⚠️ 部分完成（见备注）。
 
@@ -194,22 +194,23 @@
 
 - 公式 `d=0.9999*(1-exp(-steps/2000))`（`optim.hpp:62` ≡ `torch_utils.py:769-844`）；每个 **optimizer step** 更新一次（上游在 `optimizer_step` 内 `ema.update`，`trainer.py:937-938`；本地融合进 step kernel）。✅
 - 覆盖全部 state（含冻结参数与 BN buffers，`optim.hpp:88-89` ≡ 上游 state_dict 全量）。✅
-- 🟡 有意差异：本地**用 EMA 权重做验证**（`swapEMA`，`engine.hpp:287-289`）且 `best.safetensors` 仅存 EMA 权重（`engine.hpp:307`）；上游验证用 live 模型、`best.pt` 携带完整训练状态+ema。本地做法与部署产物一致，属改进。
+- 🟡 有意差异：本地**用 EMA 权重做验证**（`swapEMA`，`engine.hpp:343-345`）且 `best.safetensors` 仅存 EMA 权重（`engine.hpp:363`）；上游验证用 live 模型、`best.pt` 携带完整训练状态+ema。本地做法与部署产物一致，属改进。
 
 ### 4.7 freeze
 
-- 🔴（轻微 gap）本地仅支持整数前 N 层（`engine.hpp:129-134`）；上游支持整数 / 层索引列表 / 模块名列表（如 `"23.cv2"`），且始终冻结 `.dfl`（`trainer.py:386-414`）。本地模型无独立 DFL 卷积，`.dfl` 项不适用（alignment 记录有意差异 #2）；列表/名称语法缺失。
+- ✅ 已修复（2026-12-29）：支持整数 / 逗号列表 / 模块名语法（`engine.hpp:138-181` ≡ 上游 `trainer.py:386-414`）：整数 N 冻结第 0..N-1 层；列表元素拼装为匹配模式 `model.<x>.`——数字元素按层索引前缀匹配（`freeze=0,1` ≡ `freeze=2`），名称元素按子串匹配（如 `23.cv2` 冻结头部 cv2 分支，实测 36 params）。上游始终冻结 `.dfl`，本地网络无独立 DFL 卷积（16 bins 内联于头部 dfl 投影），该项不适用（alignment 有意差异 #2）。补上游「全冻结」报错（`engine.hpp:173-179` ≡ `trainer.py:414-418`）。验证：`freeze=2` 与 `freeze=0,1` grad_norm 逐位一致（57.9314），`freeze=23.cv2` 冻结 36 params 且训练正常完成。
 - 冻结参数不参与更新但 EMA 仍跟踪（`optim.hpp:34,65-66,88-89`），效果与上游一致。✅
 
 ### 4.8 验证 / early stop / 保存 / resume
 
-- 每 epoch 验证（`val` 默认 true）；patience 默认 100（`default.yaml:14`；`engine.hpp:138`）。✅
-- best 判据：本地 `-score`（即最大化 mAP50-95，`engine.hpp:291-292`）≡ 上游 `fitness=w·[P,R,mAP50,mAP50-95], w=[0,0,0,1]`（`metrics.py:1059-1062`）。✅ depth 任务用 val_loss（本地独有任务）。
-- early stop：stale 计数等价（`engine.hpp:293-297,320-321`）。🟡 上游 `possible_stop` 会在真正停止前强制多验证一次以保证 best.pt 新鲜（`trainer.py:672,685`）；本地最后一轮验证已跑过，行为近似等价。
-- 保存：`last.ckpt` 每轮、`best.safetensors` 仅改进时、`epoch{N}.ckpt` 按 `save_period`（`engine.hpp:303-309`）。🟡 上游 best.pt 含完整状态（optimizer/scaler/ema/args/metrics/git）；本地 best 为 weights-only，ckpt 状态字段较少（`checkpoint.hpp:11-12,50-51`），无 args/metrics 内嵌与版本戳。
-- resume：恢复模型/优化器/steps/rng/lossScale，要求优化器种类一致（`engine.hpp:172-177`）；🟡 无上游的参数兼容白名单（`trainer.py:1081-1125`）。
-- close_mosaic：`epochs-ep<=10` 关 mosaic（`engine.hpp:224-225`）≡ 上游 `epoch>=epochs-close_mosaic`（`trainer.py:513-516`），默认 10（`default.yaml:34`）。✅
-- 🔴（robustness gap）本地无 NaN 恢复（上游从 `last.pt` 重载 EMA 重试 ≤3 次，`trainer.py:1144-1182`）、无 OOM 自动减半 batch 重试（`trainer.py:576-611`）、无 `final_eval`（训练后重新验证 best，`trainer.py:1061-1079`）。本地非有限 loss/梯度直接抛错（`engine.hpp:121`；`optim.hpp:55-56`）。AMP 溢出处理见 alignment 有意差异 #3。
+- 每 epoch 验证（`val` 默认 true）；patience 默认 100（`default.yaml:14`；`engine.hpp:185`）。✅
+- best 判据：本地 `-score`（即最大化 mAP50-95，`engine.hpp:347-350`）≡ 上游 `fitness=w·[P,R,mAP50,mAP50-95], w=[0,0,0,1]`（`metrics.py:1059-1062`）。✅ depth 任务用 val_loss（本地独有任务）。
+- early stop：stale 计数等价（`engine.hpp:352-353,376-377,399-400`）。🟡 上游 `possible_stop` 会在真正停止前强制多验证一次以保证 best.pt 新鲜（`trainer.py:672,685`）；本地最后一轮验证已跑过，行为近似等价。
+- 保存：`last.ckpt` 每轮、`best.safetensors` 仅改进时、`epoch{N}.ckpt` 按 `save_period`（`engine.hpp:359-366`）。🟡 上游 best.pt 含完整状态（optimizer/scaler/ema/args/metrics/git）；本地 best 为 weights-only，ckpt 状态字段较少（`checkpoint.hpp:11-12,50-51`），无 args/metrics 内嵌与版本戳。
+- resume：恢复模型/优化器/steps/rng/lossScale，要求优化器种类一致（`engine.hpp:219-224`）；🟡 无上游的参数兼容白名单（`trainer.py:1081-1125`）。
+- close_mosaic：`epochs-ep<=10` 关 mosaic（`engine.hpp:278-279`）≡ 上游 `epoch>=epochs-close_mosaic`（`trainer.py:513-516`），默认 10（`default.yaml:34`）。✅
+- ✅ NaN 恢复已实现（2026-12-29，`engine.hpp:267-401` ≡ 上游 `trainer.py:1144-1182 _handle_nan_recovery`）：非有限 loss 抛 `NonfiniteLoss`（`loss.hpp:72`），fp32（lossScale==1）下非有限梯度抛同类异常（`optim.hpp:54-56`；fp16 溢出仍照旧跳步，与 GradScaler 语义一致，见 alignment 有意差异 #3）；异常类型 `types.hpp:29-34`（继承 `runtime_error`，兼容既有 catch）。捕获后重载 `last.ckpt`（权重+EMA+优化器 m/v+lossScale+best/stale+rng 重播种，与 resume 同一路径 `checkpoint::load(..., true)`），重试同一 epoch，≤3 次，成功后计数清零。两处有意偏差：(a) 首 epoch——上游仅告警并继续（`trainer.py:1160-1162`），本地 fail-fast 重抛（fp32 无 scaler，继续训练会以 NaN 权重产出垃圾模型）；(b) 3 次重试后仍非有限则抛明确错误。验证（临时注入钩子 `YOLO_NAN_TEST`，提交前已移除）：首 epoch 守卫打印 "cannot recover ... (first epoch)" 且 exit 1；epoch 2 注入 → "attempt 1/3, retrying from last.ckpt" → steps 恢复为 2 → 训练完成 exit 0；regression detect smoke 逐位一致（0.398069/0.308295/70.7803）。
+- 🟡 OOM 自动减半 batch（`trainer.py:576-611`）与 `final_eval`（训练后重验证 best，`trainer.py:1061-1079`）未实现，有意偏差：减半会静默改变 batch 及联动的 lr/wd 缩放语义（本地 OOM 直接以 HIP 错误报出，更易定位）；本地 `best.safetensors` 在改进的那次验证后立即保存（EMA 验证），权重即最佳验证时权重，重验证不改变产物。
 
 ### 4.9 上游独有 / 本地独有特性
 
@@ -345,7 +346,7 @@
 7. ✅ **已修复（2026-12-29，见 §3.2）** **§3.2 Seg 损失聚合**：聚合分母不同，缺 `overlap_mask` 与语义分支——crop_mask 门控边界与 marea 归一已对齐（`gain·S²/H`），overlap_mask 以 `Batch.owner` 索引缓冲实现（面积降序栅格化，最小覆盖实例拥有像素）；语义分支 N/A（本地无语义头）。
 8. ✅ **已修复（2026-12-29，见 §5.4）** **§5.4 增强缺失**：RandomPerspective（translate=0.1/scale=0.5 默认开启）、flipud、bgr 已实现；CutMix/CopyPaste 为有意偏差（上游默认 p=0，CLI 白名单明确拒绝）。
 9. ✅ **已修复（2026-12-29，见 §6.5）** **§6.5 Classify fitness**：本地 `score()` 改为 `(top1+top5)/2`（k=min(5,nc)，`metrics.hpp` 新增 `sum5` 与 top-k 统计），`label()`/CSV 改为记录该均值（`top1top5avg`）；cls-smoke 验证无 NaN，detect 回归逐位一致。
-10. **§4.7 freeze / §4.8 robustness**（轻微）：freeze 仅支持整数前 N 层（无列表/模块名语法）；无 NaN 重载重试与 OOM 自动减半 batch。
+10. ✅ **已修复（2026-12-29，见 §4.7/§4.8）** **§4.7 freeze 语法 + §4.8 NaN 恢复**：freeze 支持整数/列表/模块名语法（`engine.hpp:138-181`；`freeze=0,1` ≡ `freeze=2` 逐位一致，`23.cv2` 冻结 36 params，全冻结报错对齐上游）；非有限 loss/梯度抛 `NonfiniteLoss`（`types.hpp`/`loss.hpp`/`optim.hpp`），trainer 重载 `last.ckpt`（权重+EMA+优化器+rng）重试同一 epoch ≤3 次（≡ 上游 `_handle_nan_recovery`，`trainer.py:1144-1182`）。首 epoch fail-fast（上游仅告警继续）为有意偏差；OOM 减半与 `final_eval` 未实现（有意偏差，理由见 §4.8）。注入钩子验证恢复路径 + regression detect smoke 逐位一致（0.398069/0.308295/70.7803）。
 
 ### 备注
 

@@ -26,6 +26,13 @@ inline void require(bool ok, const Str &message) {
         throw std::runtime_error(message);
 }
 
+// Recoverable non-finite loss/gradient signal, caught by the trainer's NaN recovery
+// (upstream trainer.py:1144 _handle_nan_recovery). Derives from runtime_error so any
+// existing catch(runtime_error) sites keep working.
+struct NonfiniteLoss : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 using std::cerr;
 using std::size_t;
 using std::cout;

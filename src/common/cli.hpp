@@ -15,7 +15,8 @@ struct Args {
             "hsv_s",    "hsv_v",    "fliplr",      "mosaic",       "mixup",      "close_mosaic",  "box",
             "cls",      "dfl",      "pose",        "kobj",         "workers",    "augment",       "task",
             "mode",     "fraction", "freeze",      "nbs",          "dgrad",      "dlog",          "dlam",
-            "angle",    "rle"};
+            "angle",    "rle",      "degrees",     "translate",    "scale",      "shear",         "perspective",
+            "flipud",   "bgr"};
         for (size_t i = 1; i < argv.size(); i++) {
             Str s = argv[i];
             auto pos = s.find('=');

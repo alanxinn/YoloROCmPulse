@@ -49,6 +49,15 @@ struct Trainer {
         ds.hsv_s = a.real("hsv_s", ds.hsv_s);
         ds.hsv_v = a.real("hsv_v", ds.hsv_v);
         ds.fliplr = a.real("fliplr", ds.fliplr);
+        // Upstream cfg/default.yaml geometric/other augmentation defaults (degrees=0, translate=.1, scale=.5,
+        // shear=0, perspective=0, flipud=0, bgr=0); scale is float-only here (upstream also allows a tuple).
+        ds.degrees = a.real("degrees", ds.degrees);
+        ds.translate = a.real("translate", ds.translate);
+        ds.scale = a.real("scale", ds.scale);
+        ds.shear = a.real("shear", ds.shear);
+        ds.perspective = a.real("perspective", ds.perspective);
+        ds.flipud = a.real("flipud", ds.flipud);
+        ds.bgr = a.real("bgr", ds.bgr);
         ds.mixup = a.real("mixup", 0);
         ds.mosaic = a.real("mosaic", 1);
         float frac = a.real("fraction", 1);

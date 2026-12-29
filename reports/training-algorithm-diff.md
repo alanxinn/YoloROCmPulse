@@ -23,7 +23,7 @@
 | 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ✅ 已修复并验证（2026-12-29，见 §1.4） |
 | 6 | §1.3 widen_thin_boxes / min_stride 门控 | ✅ 已修复并验证（2026-12-29，见 §1.3） |
 | 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ✅ 已修复并验证（2026-12-29，见 §3.2） |
-| 8 | §5.4 增强缺失：RandomPerspective（translate/scale）、CutMix、CopyPaste、flipud、bgr | ⬜ 待处理 |
+| 8 | §5.4 增强缺失：RandomPerspective（translate/scale）、CutMix、CopyPaste、flipud、bgr | ✅ 已修复并验证（2026-12-29，见 §5.4；CutMix/CopyPaste 为有意偏差） |
 | 9 | §6.5 Classify fitness `(top1+top5)/2` | ⬜ 待处理 |
 | 10 | §4.7 freeze 列表/模块名语法 + §4.8 robustness（NaN 重试 / OOM 减半 / final_eval） | ⬜ 待处理 |
 
@@ -247,8 +247,11 @@
 
 ### 5.4 几何 / 其他增强缺失
 
-- 🔴 **无 RandomPerspective**：上游 `v8_transforms` 含 `RandomPerspective(degrees=0, translate=0.1, scale=0.5, shear=0, perspective=0)`（`augment.py:2834-2842`；`default.yaml:120-124`），其中 **translate=0.1 与 scale=0.5 默认非零**，是上游默认开启的增强。本地 `sample` 仅做等比缩放 + 居中（`data.hpp:132-138`），无平移/缩放增益/旋转/剪切/透视。→ 本地默认增强强度低于上游（mosaic+HSV+fliplr vs 上游 mosaic+仿射+CopyPaste+MixUp/CutMix+HSV+flip）。
-- 🔴 **无 CutMix / CopyPaste / flipud / bgr**：上游均有（`augment.py:2845-2878`；`default.yaml:125,127,130-132`），默认概率 0（cutmix/copy_paste/flipud/bgr），但 CopyPaste 需要 polygon 标签、flipud 需要 flip_idx，本地完全无对应实现。默认关闭时影响小，但 `translate/scale` 非默认关闭（见上条）。
+- ✅ **RandomPerspective 已实现（2026-12-29）**：原 🔴「本地仅等比缩放 + 居中、无平移/缩放增益」为真实 gap。现已在 `data.hpp sample()` 内按上游 `_compute_affine_matrix`（augment.py:1092 附近）实现 `M = T @ Sh @ R @ P @ C`：C 以 region 中心（side/2）为原点；P(2,0/1)=U(-perspective,perspective)；R 取 `cv::getRotationMatrix2D((0,0), U(-degrees,degrees), s)`，s=U(1-scale,1+scale)（scale 仅 float 形式，上游 tuple 形式未支持——已注释）；Sh(0,1)/Sh(1,0)=tan(U(-shear,shear)·π/180)；T=U(0.5-translate,0.5+translate)·side。`perspective≠0` 走 `warpPerspective`，否则 `warpAffine(M[:2])`，border=114，与上游一致。新超参 `degrees=0, translate=.1, scale=.5, shear=0, perspective=0` 取上游 default.yaml 值（translate/scale 默认开启即本次修复的核心），经 engine.hpp 接线、cli.hpp 白名单放行。标签同步变换：polygon 逐点、detect/pose 框四角 → AABB、pose 关键点均过 M（齐次坐标，w 归一）；semantic/depth 稠密目标用同一 M 以 INTER_NEAREST  warp 保持对齐。**RNG 纪律**：仿射参数仅在任一参数非零时采样，全零时不消耗 RNG、与旧管线逐位一致（验证见下）。**有意偏差**：(a) mosaic 下上游对 2S×2S 全局画布做一次仿射再中心裁剪，本地对每个象限独立仿射（掩码栅格化/owner 缓冲绑定每图坐标，全局重构风险大于收益；非 mosaic 路径 region=整幅 S×S，与上游逐位同构）；(b) 镜像先于仿射（上游先仿射后翻转），因全部仿射分布为对称 U(-d,d)，镜像共轭后分布等价；(c) 未实现上游 `box_candidates` 过滤/裁剪——本地 TAL+loss 容忍小框/出界框，与既有 letterbox 行为一致。
+- ✅ **flipud 已实现**：`sample()` 内 `flipv`（垂直镜像，`cv::flip(im,im,0)`），Y lambda 镜像、semantic/depth mask 同步翻转（mirror+flipv 同开时 flip code=-1）、pose flip_idx 重映射条件扩为 `(mirror||flipv)`；pose 无 flip_idx 时 fliplr/flipud 均禁用（对齐上游 augment.py:2857-2860 的 warning 逻辑）。默认 `flipud=0`（上游同），且仅 flipud>0 时消耗 RNG。
+- ✅ **bgr 已实现**：对齐上游 `Format._format_img`（augment.py:2478）——图像以 BGR 读入、默认翻转为 RGB 输出，以概率 `bgr` 保持 BGR 原样喂给模型；仅训练生效（`aug` 门控，对齐 dataset.py:368 `bgr=hyp.bgr if self.augment else 0`）。默认 `bgr=0`，仅 bgr>0 时消耗 RNG。
+- 🟡 **CutMix / CopyPaste 不实现（有意偏差）**：上游默认 cutmix=0.0 / copy_paste=0.0（default.yaml:125,130-132），默认配置下无行为差异。CopyPaste 需要逐实例 polygon 保留与 flip/mixup 粘贴模式，本地为「采样时即栅格化」管线、无对应结构；CutMix 需要跨样本配对与标签权重缩放。cli.hpp 白名单会明确拒绝 `cutmix=`/`copy_paste=` 参数而非静默忽略，用户不会误以为生效。
+- **验证（2026-12-29）**：ctest 通过。**精确复现**：detect 冒烟 `translate=0 scale=0`（其余默认 0）→ train_loss=0.398069 / val_loss=0.308295，与 Task 6 基线逐位一致（证明全零时零 RNG 消耗、零开销）。**默认增强（translate/scale 生效，损失预期变化）**：detect 0.398069/0.308295 → 2.64568/0.318968；seg 38.4661/5.49828 → 30.774/5.50606；pose 12.9622/11.8483 → 15.0169/11.852（pose-smoke 无 flip_idx，翻转仍关，差异纯来自仿射）。均无 NaN。**flipud=0.5 bgr=0.5** detect 冒烟正常运行（4.74221/0.313799）。val 路径 `aug=false`，新特性全部关闭，验证不受影响。
 
 ### 5.5 HSV
 
@@ -338,9 +341,9 @@
 3. ✅ **已修复（2026-12-29，见 §1.4/§6.5）** **§6.5 / §1.4 Pose OKS 面积因子**：assigner（`tal.py:449`）与 metrics（`pose_val.py:145`）两处上游均用 `box_area × 0.53`，本地两处均改为 `0.53 * w*h`（`detection_loss.hpp` / `metrics.hpp`）；损失侧保持原始面积不变（与上游 `KeypointLoss` 一致）。pose smoke 验证 OKS_mAP50-95 0.90099 → 0.612871，降幅符合预期。
 4. ✅ **已核实为误读并回改为精确对齐上游（2026-12-29，见 §6.5）** **§6.5 Seg 指标评估范围**：重读上游 b068cee `ops.py`/`segment/val.py` 确认原描述为误读——上游对预测掩码 `crop_mask`（框外置 0）、GT 不裁剪，真实语义是「框内 pred vs 全图 GT（框外 GT 记 FN）」，并非全图无门控。旧本地框门控已逼近该语义；任务 4 一度改成的全图无门控反而偏离上游。现已回改为精确复刻上游（`metrics.hpp` seg 分支）：交集仅在框内 pred 像素累加、并集覆盖全图。seg-smoke 验证 train/val loss 与 `mask_mAP50-95=0` 与修复前完全一致，ctest 通过，无退化。
 5. ✅ **已修复（2026-12-29，见 §1.4）** **§1.4 level_range 门控**：`detection_loss.hpp` pose 分支改为两遍门控（`anyGated` 预扫描 + 空回退），最细/最粗 stride 由网格导出（不硬编码 8/32），精确对齐上游 `select_candidates_in_gts`。标准 8/16/32 金字塔下与旧条件逻辑等价，pose smoke train/val loss 与修复前逐位一致、ctest 通过。
-6. **§1.3 widen_thin_boxes**：上游按细长程度动态 widen，本地固定阈值。
-7. **§3.2 Seg 损失聚合**：聚合分母不同，缺 `overlap_mask` 与语义分支。
-8. **§5.4 增强缺失**：RandomPerspective、CutMix、CopyPaste、flipud、bgr 通道序均无。
+6. ✅ **已修复（2026-12-29，见 §1.3）** **§1.3 widen_thin_boxes**：上游按细长程度动态 widen，本地固定阈值——已对齐（stride 列表由网格导出、`reach = R>1 ? 2*(R-1) : 30`、逐 GT stride 提升、仅框内测试加宽，IoU 保持原框）。
+7. ✅ **已修复（2026-12-29，见 §3.2）** **§3.2 Seg 损失聚合**：聚合分母不同，缺 `overlap_mask` 与语义分支——crop_mask 门控边界与 marea 归一已对齐（`gain·S²/H`），overlap_mask 以 `Batch.owner` 索引缓冲实现（面积降序栅格化，最小覆盖实例拥有像素）；语义分支 N/A（本地无语义头）。
+8. ✅ **已修复（2026-12-29，见 §5.4）** **§5.4 增强缺失**：RandomPerspective（translate=0.1/scale=0.5 默认开启）、flipud、bgr 已实现；CutMix/CopyPaste 为有意偏差（上游默认 p=0，CLI 白名单明确拒绝）。
 9. **§6.5 Classify fitness**：上游 `(top1+top5)/2`，本地仅 top1——best 判据不同。
 10. **§4.7 freeze / §4.8 robustness**（轻微）：freeze 仅支持整数前 N 层（无列表/模块名语法）；无 NaN 重载重试与 OOM 自动减半 batch。
 

@@ -51,8 +51,11 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 }
                 float prob = sig(t.x[t.at(o.b, 4 * R + o.cls, p)]),
                       metric = sqrtf(prob) * sq(overlap * overlap * overlap);
-                if (metric <= top[candidates - 1])
-                    continue;
+            // Upstream takes the topk of the full metric row then ANDs with the in-box mask, but out-of-box
+            // metrics are 0 and eps keeps zero-metric pairs selectable, so a strict in-box filter can only
+            // differ on ties (both are measure-zero in practice).
+            if (metric <= top[candidates - 1])
+                continue;
                 int l = candidates - 1;
                 while (l > 0 && metric > top[l - 1]) {
                     top[l] = top[l - 1];

@@ -17,7 +17,7 @@
 | # | 任务（对应 §7 优先修复建议） | 状态 |
 | --- | --- | --- |
 | 1 | §4.2 默认 lr 调度：`cos_lr` 默认对齐上游 `False` + 回改 `upstream-alignment.md` 第 21 行 | ✅ 已修复并验证（2026-12-29） |
-| 2 | §1.2 TAL 候选选择：全局 topk + `count==1` 去重（冲突 anchor 丢弃） | ⬜ 待处理 |
+| 2 | §1.2 TAL 候选选择：全局 topk + `count==1` 去重（冲突 anchor 丢弃） | ✅ 已核实无需修改（2026-12-29，原描述为误读，见 §1.2） |
 | 3 | §6.5/§1.4 Pose OKS 面积因子 0.53（assigner + metrics 两处） | ⬜ 待处理 |
 | 4 | §6.5 Seg 指标评估范围：全图 mask_iou 代替仅框内统计 | ⬜ 待处理 |
 | 5 | §1.4 Pose 标签分配 level_range `(2.0, 12.0)` 门控 + 空回退 | ⬜ 待处理 |
@@ -47,10 +47,13 @@
 
 ### 1.2 候选选择与去重
 
-- 🔴 **全局 topk vs 插入排序 top-K**
-  - 上游 `select_topk_candidates`：对每个 GT 取全局 topk 个候选（`torch.topk`），再 `mask_topk.mul_(mask_in_gts)`，并用 `scatter_add_` 统计每个 anchor 被选中的次数，`count==1` 的才保留（去重，避免一个 anchor 被多个 GT 同时选为 best）。
-  - 本地：对框内候选做插入排序取前 K，**无 count 去重**；冲突按 **max IoU** 解决（pose 按 score）。
-  - 影响：一个 anchor 可能同时是多个 GT 的正样本（上游会丢弃这类冲突 anchor），正样本集合略有不同，影响正样本数量与梯度分布。
+- ✅ **全局 topk vs 插入排序 top-K（2026-12-29 核实：原 🔴 描述为误读，本地实现与上游语义一致，无需修改）**
+  - 重读上游 `tal.py`（b068cee）后确认：`select_topk_candidates`（tal.py:264-289）中 `count_tensor = torch.zeros(metrics.shape)`，形状 `(b, n_max_obj, h*w)`，`scatter_add_(-1, topk_idxs, ...)` 沿**每个 GT 自己的 topk 列表内部**累加。由于 `torch.topk` 返回互不重复的索引，每个 `(b, gt)` 切片的计数只可能是 0 或 1——这**不是跨 GT 去重**。其真实作用是：`get_pos_mask`（tal.py:213）传入 `topk_mask=mask_gt.expand(-1,-1,topk)`，无效 GT 的 `topk_idxs` 被 `masked_fill_(~topk_mask, 0)` 全部填成索引 0，使索引 0 的计数等于 topk（>1），从而 `count_tensor.eq_(1)` 把整个无效 GT 行清零（配合 tal.py:280-281 的 eps 判空逻辑，效果等价于丢弃无有效候选的 GT）。
+  - 跨 GT 冲突（一个 anchor 被多个 GT 选中）由 `select_highest_overlaps`（tal.py:384-415）单独解决：每 anchor 只保留一个正样本，冲突时按 `overlaps.max(1)`（最大 IoU）决出胜者——这正是本地 `match` 循环（`detection_loss.hpp:140-165`）的行为（pose 分支按 score 决胜，对应上游 pose 用 OKS 作 overlap 进入同一机制）。
+  - 唯一的实现差异：上游对整行 `align_metric` 取全局 topk 后再 `mask_topk.mul_(mask_in_gts)`（tal.py:279、215），本地只对框内候选排序取前 K。但 `get_box_metrics`（tal.py:243-245）把 align_metric scatter 进全零张量，**框外候选的 metric 恒为 0**；且 Seg 分支显式 `+ self.eps` 保证零 metric 对也可入选（tal.py:475）。因此两种做法只在「框内候选不足 K 个、且框外存在零 metric 占位」的平局场景下有差异——上游会用零 metric 的框外 anchor 占满 topk（随后被 `mask_in_gts` 相乘清零，等效于不选），与本地「只从框内选」结果相同。✅ 语义等价。
+  - one2one 分支（上游 `E2EDetectLoss` tal_topk=1 / `E2ELoss` tal_topk=7+topk2=1，loss.py:1151-1177）：本地 `K = one ? 1 : 10` 已覆盖 `tal_topk=1` 情形（topk2 机制本地未实现，属 §1.2 之外的 E2E 调度差异，不在本任务范围）。
+  - pose/seg/obb 分支：上游 `PoseTaskAlignedAssigner` / `SegTaskAlignedAssigner` / `RotatedTaskAlignedAssigner`（tal.py:418、455、515）均继承 `TaskAlignedAssigner` 并复用同一个 `get_pos_mask`/`select_topk_candidates`，冲突解决同样是 `select_highest_overlaps`；本地各分支共用同一候选循环与 match 循环，结论与检测一致。
+  - 已在 `detection_loss.hpp` 候选循环处补充注释说明「框内过滤 vs 全局 topk+AND mask 等价」的原因（仅注释，无行为变更）。
 
 - 🟡 **对齐分数归一化**
   - 上游：`align *= pos_overlaps / (pos_align + eps)` 然后 `amax(-2)`（按 GT 维度取最大）。
@@ -325,7 +328,7 @@
 ### 优先修复建议（🔴 项，按影响排序）
 
 1. ✅ **已修复（2026-12-29，见 §4.2）** **§4.2 默认 lr 调度**：上游 8.4.264 `default.yaml:33` 为 `cos_lr: False`（默认**线性**衰减），本地默认**余弦** one_cycle——默认训练日程不一致，直接影响所有未显式指定 `cos_lr` 的训练。⚠️ `upstream-alignment.md` 第 21 行称「`cos_lr` 默认 True、两者一致」，与 b068cee 不符，**需复核修正该记录**。
-2. **§1.2 TAL 候选选择**：上游全局 topk + `count==1` 去重（冲突 anchor 丢弃），本地插入排序 top-K 无去重（max IoU 解冲突）——正样本集合不同，影响梯度分布。
+2. ✅ **已核实无需修改（2026-12-29，见 §1.2）** **§1.2 TAL 候选选择**：经重读上游 `tal.py`（b068cee）确认原描述为误读——`count==1` 不是跨 GT 去重，而是丢弃无有效候选的 GT 行（无效 GT 的 topk 索引被填 0 导致计数=topk）；跨 GT 冲突由 `select_highest_overlaps` 按最大 IoU 解决，与本地 match 循环一致；「框内候选排序」与「全局 topk 再 AND 框内 mask」在零 metric 平局之外语义等价。**本地实现无需修改**（已补注释）。
 3. **§6.5 / §1.4 Pose OKS 面积因子**：assigner（`tal.py:449`）与 metrics（`pose_val.py:145`）两处上游均用 `box_area × 0.53`，本地两处均为裸 `w*h`——pose 分配与 pose mAP 均与上游不可直接对比（本地 OKS 系统性偏高）。
 4. **§6.5 Seg 指标评估范围**：本地仅在预测框内统计 proto 激活（框外 GT 掩码全记 FN），上游 `mask_iou` 全图计算——seg mAP 系统性偏低。
 5. **§1.4 level_range 门控**：上游 `PoseTaskAlignedAssigner` 有 `(2.0, 12.0)` 层门控（空则回退），本地无。

@@ -3,13 +3,13 @@
 // Epoch-level reporting. Predictions are decoded on device, then ranked per class.
 struct Metrics {
     Dataset &data;
-    double sum = 0, count = 0;
+    double sum = 0, count = 0, sum5 = 0; // sum5: classify top-k hits (upstream ClassifyMetrics.fitness)
     map<int, int> truth;
     map<int, vector<pair<float, int>>> matches;
     vector<double> inter, uni;
     Metrics(Dataset &d) : data(d), inter(d.nc), uni(d.nc) {}
     Str label() const {
-        return data.task == "classify"   ? "top1"
+        return data.task == "classify"   ? "top1top5avg"
                : data.task == "depth"    ? "RMSE_m"
                : data.task == "semantic" ? "mIoU"
                : data.task == "pose"     ? "OKS_mAP50-95"
@@ -21,7 +21,7 @@ struct Metrics {
         if (data.task == "depth")
             return sqrt(sum / max(1., count));
         if (data.task == "classify")
-            return sum / max(1., count);
+            return (sum + sum5) / (2.0 * max(1., count)); // upstream fitness = (top1 + top5) / 2
         if (data.task == "semantic") {
             double acc = 0;
             int n = 0;
@@ -89,6 +89,14 @@ struct Metrics {
                         pred = c;
                 if (data.task == "classify") {
                     sum += pred == target;
+                    // top-k membership, k = min(5, nc), ties broken by class index (upstream val.py topk order).
+                    int k = min(5, C);
+                    vector<pair<float, int>> s;
+                    s.reserve(C);
+                    for (int c = 0; c < C; c++)
+                        s.push_back({a[x.at(q, c, r)], c});
+                    std::stable_sort(s.begin(), s.end(), [](auto &p, auto &q) { return p.first > q.first; });
+                    sum5 += any_of(s.begin(), s.begin() + k, [&](auto &p) { return p.second == int(target); });
                     count++;
                 } else {
                     uni[int(target)]++;

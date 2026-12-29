@@ -24,7 +24,7 @@
 | 6 | §1.3 widen_thin_boxes / min_stride 门控 | ✅ 已修复并验证（2026-12-29，见 §1.3） |
 | 7 | §3.2 Seg 损失聚合（crop_mask BCE 分母、overlap_mask、语义分支） | ✅ 已修复并验证（2026-12-29，见 §3.2） |
 | 8 | §5.4 增强缺失：RandomPerspective（translate/scale）、CutMix、CopyPaste、flipud、bgr | ✅ 已修复并验证（2026-12-29，见 §5.4；CutMix/CopyPaste 为有意偏差） |
-| 9 | §6.5 Classify fitness `(top1+top5)/2` | ⬜ 待处理 |
+| 9 | §6.5 Classify fitness `(top1+top5)/2` | ✅ 已修复并验证（2026-12-29，见 §6.5） |
 | 10 | §4.7 freeze 列表/模块名语法 + §4.8 robustness（NaN 重试 / OOM 减半 / final_eval） | ⬜ 待处理 |
 
 状态标记：⬜ 待处理 / 🔧 进行中 / ✅ 已修复并验证 / ⚠️ 部分完成（见备注）。
@@ -310,7 +310,7 @@
   - **阈值语义**：上游 `process_mask` 对 crop 后掩码 `gt_(0.0)`、`process_mask_native` 用 `torch.gt(c, 0)`（`ops.py`），即 `> 0` 且**无 sigmoid**（proto 系数加权后直接二值化）；本地 `v > 0` 与之等价，保持不变（已在代码注释中说明）。
   - **GT 侧**：上游 segment `val.py:_prepare_batch` 将 GT 掩码插值到 `imgsz//4` 并 `.gt_(0.5)`，**不裁剪到框**；本地 `data.hpp` 用 `fillPoly` 在 `S/4` 网格光栅化多边形，语义一致。
   - **性能**：每个候选框的全图二值 pred mask 采用**惰性展开**——首次遇到同类 GT 时展开一次（`vector<unsigned char> pm`），后续同类 GT 复用，避免重复 proto×系数 计算；框门控只是在累加时多一个 cell-center 比较，开销可忽略。
-- 🔴 **Classify fitness**：上游 `(top1 + top5) / 2`（`metrics.py` `ClassifyMetrics.fitness`）；本地 `score()` 仅 top1。best 判据不同。
+- ✅ **Classify fitness 已修复（2026-12-29）**：上游 `ClassifyMetrics.fitness = (top1 + top5) / 2`（`metrics.py:1424-1473`：`acc = stack((correct[:,0], correct.max(1).values))`；`val.py:91-92`：`n5 = min(preds.shape[1], len(names), 5)` 取前 k 个索引），单标签分类以该 fitness 作为 best 判据；本地原仅 top1。现 `metrics.hpp`：新增 `sum5`，classify 分支对每样本在 C 类 logits 上统计 target 是否落入前 k（k = min(5, nc)，稳定排序、并列按类索引序，与上游 topk 顺序一致）；`score()` 改为 `(sum + sum5) / (2.0 * max(1., count))`；`engine.hpp:302` fitness = -score 随之自动对齐。显示与 CSV：`label()` 由 `"top1"` 改为 `"top1top5avg"`（仅 classify 受影响，其他任务输出不变）；results CSV 的 val 列（`engine.hpp:329`）现记录该均值而非纯 top1。验证：cls-smoke（`datasets/cls-smoke/`，8 类 × 4 train + 2 val，imgsz=64/1 epoch，`runs/task9/train`）`val_loss=2.08465 top1top5avg=0.375` 无 NaN；detect 回归（`runs/task9/reg`，translate=0 scale=0）train_loss=0.398069 / val_loss=0.308295 与修复前逐位一致，ctest 通过。best 判据对齐经代码阅读确认（1 epoch smoke 无法触发改进路径）。
 - 🟡 **Depth 指标集**：上游 `DepthMetrics` 输出 delta1-3 / abs_rel / rmse / silog，fitness = delta1；本地仅 RMSE（`score()` 返回 RMSE）。本地 depth 为自有任务（dlog/dgrad/dlam 损失），指标集为简化实现。
 - ✅ **Semantic fitness**：上游 `miou`（仅统计有 GT 的类）≡ 本地 `score()` 的 mIoU-over-present-classes（`metrics.hpp:26-33`）。
 
@@ -344,7 +344,7 @@
 6. ✅ **已修复（2026-12-29，见 §1.3）** **§1.3 widen_thin_boxes**：上游按细长程度动态 widen，本地固定阈值——已对齐（stride 列表由网格导出、`reach = R>1 ? 2*(R-1) : 30`、逐 GT stride 提升、仅框内测试加宽，IoU 保持原框）。
 7. ✅ **已修复（2026-12-29，见 §3.2）** **§3.2 Seg 损失聚合**：聚合分母不同，缺 `overlap_mask` 与语义分支——crop_mask 门控边界与 marea 归一已对齐（`gain·S²/H`），overlap_mask 以 `Batch.owner` 索引缓冲实现（面积降序栅格化，最小覆盖实例拥有像素）；语义分支 N/A（本地无语义头）。
 8. ✅ **已修复（2026-12-29，见 §5.4）** **§5.4 增强缺失**：RandomPerspective（translate=0.1/scale=0.5 默认开启）、flipud、bgr 已实现；CutMix/CopyPaste 为有意偏差（上游默认 p=0，CLI 白名单明确拒绝）。
-9. **§6.5 Classify fitness**：上游 `(top1+top5)/2`，本地仅 top1——best 判据不同。
+9. ✅ **已修复（2026-12-29，见 §6.5）** **§6.5 Classify fitness**：本地 `score()` 改为 `(top1+top5)/2`（k=min(5,nc)，`metrics.hpp` 新增 `sum5` 与 top-k 统计），`label()`/CSV 改为记录该均值（`top1top5avg`）；cls-smoke 验证无 NaN，detect 回归逐位一致。
 10. **§4.7 freeze / §4.8 robustness**（轻微）：freeze 仅支持整数前 N 层（无列表/模块名语法）；无 NaN 重载重试与 OOM 自动减半 batch。
 
 ### 备注

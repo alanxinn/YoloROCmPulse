@@ -11,7 +11,7 @@ from pathlib import Path
 task, baseline_file, results_file, separator, *command = sys.argv[1:]
 if separator != "--" or not command:
     raise SystemExit("invalid command")
-baseline = Path(baseline_file).read_text()
+baseline = Path(baseline_file).read_text(encoding="utf-8-sig")
 match = re.search(r"^val_loss=\S+\s+([A-Za-z0-9_-]+)=([-+\d.eE]+)", baseline, re.M)
 if not match:
     raise SystemExit("missing baseline metric")

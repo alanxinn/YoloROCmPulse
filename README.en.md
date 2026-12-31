@@ -16,6 +16,8 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 
 Tasks include detection, instance segmentation, pose, oriented boxes and classification, plus semantic segmentation and depth for YOLO26. Use `model=*.yaml` for random initialization. Resume with `model=.../last.ckpt resume=True`. Common options include `imgsz`, `batch`, `optimizer`, `amp`, `project` and `name`.
 
+`prefetch=True` prepares the next batch on the CPU (image IO, decode, augmentation) in a background thread, overlapping it with the current batch's GPU forward/backward to cut training time. The first batch is always built synchronously; at most one batch is prepared in the background at any time, and a single-batch dataset never uses a background worker. The extra host memory is about one in-flight batch of pixels and labels (pixels: `batch*3*imgsz*imgsz*4` bytes). It is off by default, keeping the serial path; when enabled, it does not change training parameters, precision settings, or the augmentation RNG draw sequence. To compare, run identical settings with and without `prefetch` and check the `seconds` column in `results.csv` or `images/s` in the log. The speedup has not been measured in this repository.
+
 ## Full dataset validation
 
 Each run uses up to 5 epochs and stops when the metric reaches the initial weight baseline minus 3 percentage points. Below are the 12-run Nano regression results on ROCm 10.2.0 (completed 2026-12-31, W7900D); see [verify-n-results-10.2.0.md](reports/verify-n-results-10.2.0.md) for the per-model comparison against the 7.2.1 baseline. In the Gap column each block is about 1 percentage point: █ below baseline, ░ above baseline.

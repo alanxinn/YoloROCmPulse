@@ -7,8 +7,46 @@
 
 #include <chrono>
 #include <fstream>
+#include <future>
 #include <numbers>
 #include <sstream>
+
+// Overlaps the CPU-side preparation of the next training batch (image IO, decode, augmentation,
+// label parsing) with the GPU forward/backward of the current batch. At most one batch is in
+// flight: each batch is prepared by its own std::async task, but the next one launches only while
+// the previous batch is being consumed, so the extra host memory stays at one pending Batch.
+// The worker gets a private copy of the training RNG and the state is handed back only when that
+// batch is actually consumed, so the augmentation draw sequence stays bit-identical to the serial
+// loop; discarded prefetches (nothing is launched after the last batch, and a retry or error exit
+// leaves the try block, where the pending future is waited on and destroyed before the dataset
+// changes) never touch the main RNG. The destructor waits for a running worker, so exceptions
+// cannot unwind past a dangling Dataset reference. Disabled (default) leaves the serial path
+// untouched: the launch call site is guarded by enabled, so no thread is ever created.
+struct BatchPrefetch {
+    Dataset &ds;
+    mt19937 &rng; // main training RNG; only the main thread touches it
+    mt19937 work; // worker-private copy; snapshotted at launch, handed back at take
+    std::future<Batch> pending;
+    bool enabled;
+    BatchPrefetch(Dataset &d, mt19937 &r, bool on) : ds(d), rng(r), work(r), enabled(on) {}
+    ~BatchPrefetch() { wait(); }
+    void wait() {
+        if (pending.valid())
+            pending.wait();
+    }
+    void launch(int pos, int count, int S, bool aug) {
+        work = rng;
+        pending = std::async(std::launch::async,
+                             [this, pos, count, S, aug] { return ds.batch(ds.train, pos, count, S, aug, work); });
+    }
+    Batch take(int pos, int count, int S, bool aug) {
+        if (!pending.valid())
+            return ds.batch(ds.train, pos, count, S, aug, rng); // no worker in flight: stay serial
+        Batch b = pending.get(); // worker errors surface where the batch would be consumed
+        rng = work;              // hand back the RNG state after this batch
+        return b;
+    }
+};
 
 struct Trainer {
     Args &args;
@@ -265,10 +303,16 @@ struct Trainer {
         // loss/gradient throws NonfiniteLoss; reload last.ckpt (weights+EMA+optimizer) and
         // retry the same epoch, max 3 attempts; first epoch / missing ckpt cannot recover.
         int nanAttempts = 0, startEpoch = state.epoch;
+        bool aug = a.flag("augment", true);
         for (int ep = state.epoch; ep < epochs; ep++) {
             bool patienceStop = false;
             for (;;) {
                 try {
+                    // Declared inside the try: stack unwinding into the catch below first waits for
+                    // and destroys the pending future, freeing an unconsumed batch or discarding
+                    // its stored exception (only take()'s get() rethrows), before recovery
+                    // reshuffles the dataset.
+                    BatchPrefetch prefetch(ds, rng, a.flag("prefetch", false));
                     auto started = std::chrono::steady_clock::now();
                     ds.train = sortedTrain;
                     std::shuffle(ds.train.begin(), ds.train.end(), rng);
@@ -290,7 +334,14 @@ struct Trainer {
                     g.zero();
                     for (int i = 0; i < nb; i++) {
                         int pos = i * batch;
-                        auto b = ds.batch(ds.train, pos, batch, S, a.flag("augment", true), rng);
+                        // First batch (and any retry) has no pending worker and stays synchronous;
+                        // each batch launches the next one only while itself being consumed, so a
+                        // single-batch epoch never creates a thread and nothing launches after the
+                        // last batch.
+                        auto b = prefetch.take(pos, batch, S, aug);
+                        if (prefetch.enabled && i + 1 < nb)
+                            // Prepare the next batch now so its CPU work overlaps this batch's GPU work.
+                            prefetch.launch(pos + batch, batch, S, aug);
                         g.begin(true);
                         loss.scale = opt.scale = state.lossScale;
                         auto p = net.forward(b.input(g));

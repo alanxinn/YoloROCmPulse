@@ -17,6 +17,8 @@ endif()
 include(cmake/DependencyVersions.cmake)
 include(cmake/${CMAKE_SYSTEM_NAME}.cmake)
 enable_language(CXX)
+# Fetch the platform thread flags needed by the trainer's batch prefetch.
+find_package(Threads REQUIRED)
 
 add_library(yolo_platform STATIC ${YOLO_PLATFORM_SOURCE})
 target_include_directories(yolo_platform PUBLIC "${PROJECT_SOURCE_DIR}/src")
@@ -36,7 +38,7 @@ foreach(target IN ITEMS yolo gradients)
   target_link_libraries(${target} PRIVATE yolo_platform yolo_backend yolo_yaml)
   yolo_configure_runtime(${target})
 endforeach()
-target_link_libraries(yolo PRIVATE yolo_download yolo_image yolo_zip)
+target_link_libraries(yolo PRIVATE yolo_download yolo_image yolo_zip Threads::Threads)
 
 install(TARGETS yolo RUNTIME DESTINATION bin)
 if(NOT CMAKE_INSTALL_PREFIX STREQUAL PROJECT_SOURCE_DIR)

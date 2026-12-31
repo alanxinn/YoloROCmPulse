@@ -16,7 +16,7 @@ struct Args {
             "cls",      "dfl",      "pose",        "kobj",         "workers",    "augment",       "task",
             "mode",     "fraction", "freeze",      "nbs",          "dgrad",      "dlog",          "dlam",
             "angle",    "rle",      "degrees",     "translate",    "scale",      "shear",         "perspective",
-            "flipud",   "bgr"};
+            "flipud",   "bgr",      "prefetch"};
         for (size_t i = 1; i < argv.size(); i++) {
             Str s = argv[i];
             auto pos = s.find('=');

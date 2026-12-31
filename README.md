@@ -16,6 +16,8 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 
 支持检测、实例分割、姿态、旋转框、分类，以及 YOLO26 语义分割和深度。使用 `model=*.yaml` 随机初始化。续训使用 `model=.../last.ckpt resume=True`。常用参数包括 `imgsz`、`batch`、`optimizer`、`amp`、`project` 和 `name`。
 
+`prefetch=True` 用后台线程提前在 CPU 上准备下一批的图像读取与增强，与当前批的 GPU 前反向重叠，以降低训练耗时。首批始终同步构建，之后任一时刻至多有一批在后台准备；单批数据集不启用后台预取。额外主机内存约为一个在制批次的像素与标签数据（像素为 `batch×3×imgsz×imgsz×4` 字节）。默认关闭，保持原串行路径；开启后不改变训练参数、精度设置和增强 RNG 抽样序列。对照方法：相同参数分别开关 `prefetch`，比较 `results.csv` 的 `seconds` 列或日志中的 `images/s`。该开关的提速幅度未在本仓库实测。
+
 ## 全量验证
 
 每组最多 5 轮，指标达到初始权重基线减 3 个百分点时早停。以下为 ROCm 10.2.0 的 12 组 Nano 回归结果（2026-12-31 完成，W7900D），与 7.2.1 基线的逐组对比见 [verify-n-results-10.2.0.md](reports/verify-n-results-10.2.0.md)。「差距」列每格约 1 个百分点，█ 低于基线、░ 高于基线。

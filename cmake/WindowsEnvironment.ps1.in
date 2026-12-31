@@ -2,5 +2,10 @@
 $env:HIP_PATH = '@ROCM_ROOT@'
 $env:ROCM_PATH = $env:HIP_PATH
 $env:ROCBLAS_TENSILE_LIBPATH = "$env:HIP_PATH/bin/rocblas/library"
-$env:HIPBLASLT_TENSILE_LIBPATH = "$env:HIP_PATH/bin/hipblaslt/library"
+# HIPBLASLT_TENSILE_LIBPATH is cleared (not merely left unset): hipBLASLt then locates
+# $env:HIP_PATH/bin/hipblaslt/library relative to libhipblaslt.dll and appends the
+# detected architecture sub-directory (gfxNNNN) itself. Setting it to the library root
+# would use the value verbatim and miss the per-arch subdir; removing the assignment
+# here would not clear a value inherited from an older session, so delete it explicitly.
+Remove-Item Env:HIPBLASLT_TENSILE_LIBPATH -ErrorAction SilentlyContinue
 $env:PATH = "$env:HIP_PATH/bin;$env:HIP_PATH/lib/llvm/bin;@YOLO_CPP_ROOT@/bin;$env:PATH"

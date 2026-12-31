@@ -26,4 +26,4 @@
 
 开发阶段的其他规格和任务验证见 [既有验证记录](README.md)。
 
-更新命令为 `python3 tools/verify-n-report.py`。
+更新命令为 `python3 tools/verify-n-report.py --root runs/verify5 --out reports/verify-n-results.md`。

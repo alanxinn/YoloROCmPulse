@@ -9,4 +9,5 @@
 - 安装后的命令读取重命名的官方 YOLO11n 权重，417 个参数及缓冲区全部匹配。YOLO26n 使用 256 输入，重载最佳权重前后框 mAP50-95 均为 0.206193，验证损失相差约 0.00001。从 last.ckpt 恢复后步数从 1 增至 2。
 - CPU 设备、无效设备编号、隐藏全部 GPU 和选择 YOLO27 均返回非零状态。另跑过 BF16+SGD 和 FP32+MuSGD 的检测训练。
 - 12 组 Nano（检测、分割、姿态、旋转框 × v8/11/26）在 Windows 下从官方权重全量复跑，结果存于 runs/verify5，汇总见 [verify-n-results.md](verify-n-results.md)。11 组达到基线减 3 个百分点后早停，yolo26n-obb 跑满 5 轮未达阈值。
+- 同 12 组 Nano 在 ROCm 10.2.0 新构建下复跑（2026-12-31 完成），结果存于 runs/verify5-rocm-10.2.0，汇总见 [verify-n-results-10.2.0.md](verify-n-results-10.2.0.md)（含与 7.2.1 的逐组对比）。11 组达标早停，yolo26n-obb 跑满 5 轮未达阈值，与 7.2.1 一致；两组差值最大变化 0.37pp（yolov8n-pose），回归通过。
 - verification.csv 给出各次开发验证的逐项结果。微型数据集结果不可作为全量基准精度。记录中的设备显存为采样时整张卡占用。

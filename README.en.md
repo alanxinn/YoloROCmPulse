@@ -18,24 +18,24 @@ Tasks include detection, instance segmentation, pose, oriented boxes and classif
 
 ## Full dataset validation
 
-Each run uses up to 5 epochs and stops when the metric reaches the initial weight baseline minus 3 percentage points. Results below use validation sets and are updated as training proceeds.
+Each run uses up to 5 epochs and stops when the metric reaches the initial weight baseline minus 3 percentage points. Below are the 12-run Nano regression results on ROCm 10.2.0 (completed 2026-12-31, W7900D); see [verify-n-results-10.2.0.md](reports/verify-n-results-10.2.0.md) for the per-model comparison against the 7.2.1 baseline. In the Gap column each block is about 1 percentage point: █ below baseline, ░ above baseline.
 
 <!-- results:start -->
 
-| Model | Task | Dataset | Epochs | mAP | Baseline | Δ (pp) | Status |
-| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| yolov8n | Detection | COCO2017 | 1 | 34.50% | 36.30% | -1.80 | Threshold reached |
-| yolo11n | Detection | COCO2017 | 1 | 36.29% | 38.33% | -2.04 | Threshold reached |
-| yolo26n | Detection | COCO2017 | 1 | 37.89% | 38.92% | -1.03 | Threshold reached |
-| yolov8n-seg | Instance segmentation | COCO2017 | 1 | 27.72% | 28.18% | -0.47 | Threshold reached |
-| yolo11n-seg | Instance segmentation | COCO2017 | 1 | 29.13% | 29.88% | -0.76 | Threshold reached |
-| yolo26n-seg | Instance segmentation | COCO2017 | 1 | 31.26% | 30.40% | +0.85 | Threshold reached |
-| yolov8n-pose | Pose | COCO Keypoints | 1 | 48.97% | 50.51% | -1.54 | Threshold reached |
-| yolo11n-pose | Pose | COCO Keypoints | 1 | 47.99% | 50.24% | -2.25 | Threshold reached |
-| yolo26n-pose | Pose | COCO Keypoints | 1 | 57.98% | 56.76% | +1.22 | Threshold reached |
-| yolov8n-obb | Oriented boxes | DOTA v1.0 | 2 | 30.42% | 33.40% | -2.98 | Threshold reached |
-| yolo11n-obb | Oriented boxes | DOTA v1.0 | 2 | 31.17% | 33.96% | -2.79 | Threshold reached |
-| yolo26n-obb | Oriented boxes | DOTA v1.0 | 5 | 29.66% | 33.77% | -4.11 | Finished below threshold |
+| Model | Task | Dataset | Epochs | mAP | Baseline | Δ (pp) | Gap | Status |
+| --- | --- | --- | ---: | ---: | ---: | ---: | :--- | --- |
+| yolov8n | Detection | COCO2017 | 1 | 34.52% | 36.30% | -1.78 | ██ | Threshold reached |
+| yolo11n | Detection | COCO2017 | 1 | 36.13% | 38.33% | -2.20 | ██ | Threshold reached |
+| yolo26n | Detection | COCO2017 | 1 | 37.92% | 38.92% | -1.01 | █ | Threshold reached |
+| yolov8n-seg | Instance segmentation | COCO2017 | 1 | 27.72% | 28.18% | -0.46 | █ | Threshold reached |
+| yolo11n-seg | Instance segmentation | COCO2017 | 1 | 29.21% | 29.88% | -0.67 | █ | Threshold reached |
+| yolo26n-seg | Instance segmentation | COCO2017 | 1 | 31.31% | 30.40% | +0.90 | ░ | Threshold reached |
+| yolov8n-pose | Pose | COCO Keypoints | 1 | 48.60% | 50.51% | -1.91 | ██ | Threshold reached |
+| yolo11n-pose | Pose | COCO Keypoints | 1 | 47.88% | 50.24% | -2.35 | ██ | Threshold reached |
+| yolo26n-pose | Pose | COCO Keypoints | 1 | 58.09% | 56.76% | +1.32 | ░ | Threshold reached |
+| yolov8n-obb | Oriented boxes | DOTA v1.0 | 2 | 30.44% | 33.40% | -2.96 | ███ | Threshold reached |
+| yolo11n-obb | Oriented boxes | DOTA v1.0 | 2 | 31.16% | 33.96% | -2.80 | ███ | Threshold reached |
+| yolo26n-obb | Oriented boxes | DOTA v1.0 | 5 | 29.66% | 33.77% | -4.11 | ████ | Finished below threshold |
 
 <!-- results:end -->
 
@@ -52,6 +52,18 @@ To check versions without compiling, substitute your SDK and library prefixes be
 ```sh
 cmake "-DROCM_ROOT=/path/to/rocm" "-DYOLO_CPP_ROOT=/path/to/cpp" -P cmake/DependencyVersions.cmake
 ```
+
+### Current version status (verified on Windows)
+
+Locked versions: rocm 10.2.0 / hip 7.17.26434 / rocblas 5.8.0 / miopen 3.6.2 (OpenCV 5.1.0, yaml-cpp 0.8.0, libzip 1.12.1 and libcurl 8.24.0 unchanged). The Windows SDK lives in `YoloROCmPulse-deps/windows-x64/rocm-sdk-10.2.0`, unpacked from the TheRock package `therock-dist-windows-gfx110X-all-10.2.0.tar.gz` (SHA-256 `C83ED503…58E1`). Verified on an AMD Radeon PRO W7900D (gfx1100) with driver 32.0.31036.5004 (HIP runtime 10.0.3686): gradients 8/8, training losses for all three precisions match the 7.2.1 baseline exactly, val/resume succeed, memory use -24 MiB, CTest passes. The full 12-run Nano regression is complete: 11 runs stopped early after reaching baseline minus 3 percentage points, and yolo26n-obb finished all 5 epochs below the threshold (-4.11pp, same as 7.2.1). Compared with the 7.2.1 baseline, the largest per-model delta shift is 0.37pp (yolov8n-pose) and all others are ≤0.16pp, so the regression passes; see [verify-n-results-10.2.0.md](reports/verify-n-results-10.2.0.md). Linux is unverified (no matching SDK), so only the Windows status is recorded. See `runs/rocm-10.2.0/ACCEPTANCE-10.2.0.md` for acceptance details.
+
+Known issues:
+
+- The driver's System32 copy of `amdhip64_7.dll` (10.0.3679) shadows the SDK version (10.0.3686) and triggers rocBLAS `hipErrorInvalidDeviceFunction:98`. Workaround: copy the SDK `amdhip64_7.dll` into the executable directory (the application directory wins). The default `cmake --install` does not do this automatically; run the same copy into `bin` as shown in the Windows x64 section. `tools/verify-n-train-win.ps1` verifies it before the queue starts: on mismatch it attempts replacement, and stops only if replacement or the final verification fails.
+- A fixed +10s GPU initialization cost is incurred per process.
+- hipBLASLt 1.5.0 now uses per-architecture sub-directories; the environment script explicitly clears `HIPBLASLT_TENSILE_LIBPATH` (including values inherited from older sessions). The library locates its own `library` directory and appends the architecture sub-directory.
+
+Rollback: the old SDK `windows-x64/rocm-sdk` and old build `build-windows` are kept. Rolling back requires restoring `dependencies.lock.json` and `cmake/Windows.cmake`, then reinstalling from the old build. Note that an app-directory `amdhip64_7.dll` from 10.2.0 left in `bin` is not updated by reinstalling the old `yolo.exe`: restore the matching old SDK (7.2.1) `amdhip64_7.dll`, or run from a separate clean old directory.
 
 ### Linux
 
@@ -76,7 +88,7 @@ cmake --install build-linux
 
 Use an x64 VS 2022 Developer PowerShell with Desktop development with C++, the Windows SDK and Ninja. Use AMD Clang with a matching ROCm distribution that includes MIOpen. The regular HIP SDK alone may lack MIOpen.
 
-By default the build looks for `rocm-sdk` and `cpp/Library` under `../YoloROCmPulse-deps/windows-x64`. Set `-DYOLO_WINDOWS_DEPS=...` or override the two prefixes separately with `-DROCM_ROOT=...` and `-DYOLO_CPP_ROOT=...`. Use a fresh build directory or clear the CMake cache when switching SDKs.
+By default the build looks for `rocm-sdk-<version>` (currently `rocm-sdk-10.2.0`) and `cpp/Library` under `../YoloROCmPulse-deps/windows-x64`. Set `-DYOLO_WINDOWS_DEPS=...` or override the two prefixes separately with `-DROCM_ROOT=...` and `-DYOLO_CPP_ROOT=...`. Use a fresh build directory or clear the CMake cache when switching SDKs.
 
 ```powershell
 cmake --preset windows
@@ -84,8 +96,11 @@ cmake --preset windows
 cmake --build --preset windows
 ctest --preset windows
 cmake --install build-windows
+Copy-Item "$env:HIP_PATH\bin\amdhip64_7.dll" .\bin\ -Force
 .\bin\yolo.exe checks
 ```
+
+The `Copy-Item` line is the required workaround for the shadowing driver `amdhip64_7.dll` (see Known issues); a clean clone on driver 32.0.31036.5004 must run it. The source uses `$env:HIP_PATH` set by the loaded environment script, so it also works with a custom `-DROCM_ROOT`.
 
 Load the generated `WindowsEnvironment.ps1` in each new terminal to set process-local DLL and GPU library paths. Both presets install to the project's `bin` directory. CTest covers the platform and path helpers. Build and run the separate `gradients` target for GPU checks.
 

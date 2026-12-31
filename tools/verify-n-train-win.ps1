@@ -6,45 +6,38 @@
 #   .\tools\verify-n-train-win.ps1 plan     仅生成 control/plan
 #   .\tools\verify-n-train-win.ps1          前台运行队列
 #   .\tools\verify-n-train-win.ps1 status   查看队列状态
-# 后台不间断运行（等效 nohup）：
-#   Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','tools\verify-n-train-win.ps1' -WindowStyle Hidden
-param([Parameter(Position = 0)][string]$Mode = "")
+# 构建/输出目录可用 -BuildDir/-OutDir 或环境变量 YOLO_BUILD_DIR/YOLO_VERIFY_OUT 选择：
+#   默认 10.2.0 新构建 build-windows-rocm-10.2.0 与隔离输出 runs\verify5-rocm-10.2.0；
+#   旧用法（7.2.1 基线队列）需显式 -BuildDir build-windows -OutDir runs\verify5
+# 运行模式只使用 -BuildDir 所选目录中配对的 WindowsEnvironment.ps1 与 yolo.exe，不兜底 bin
+# （bin 可能残留旧版本，混用新旧运行时会出错）；缺少时按提示先构建该目录。
+# plan/status 不接触 GPU，无需环境脚本、yolo.exe 或 Python，可在任意终端独立运行。
+# 后台不间断运行（等效 nohup；路径含空格时参数已加引号）：
+#   Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','"tools\verify-n-train-win.ps1"' -WindowStyle Hidden
+param(
+    [Parameter(Position = 0)][string]$Mode = "",
+    [string]$BuildDir = $env:YOLO_BUILD_DIR,
+    [string]$OutDir = $env:YOLO_VERIFY_OUT
+)
+if (-not $BuildDir) { $BuildDir = 'build-windows-rocm-10.2.0' }
+if (-not $OutDir) { $OutDir = 'runs\verify5-rocm-10.2.0' }
 
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-
-# ROCm/HIP DLL 环境（与 bin\WindowsEnvironment.ps1 相同内容，由构建生成）
-$envFile = Join-Path $root 'build-windows\WindowsEnvironment.ps1'
-if (Test-Path $envFile) { . $envFile }
-
-$yolo = $null
-foreach ($cand in @('bin\yolo.exe', 'build-windows\yolo.exe')) {
-    if (Test-Path (Join-Path $root $cand)) { $yolo = (Resolve-Path $cand).Path; break }
-}
-if (-not $yolo) { Write-Host "缺少 yolo.exe：请先 cmake --preset windows && cmake --build --preset windows"; exit 1 }
-
-# Python 解析：依次探测 py/python3/python，跳过无法执行的 Store 别名（退出码 9009）
-$py = $null
-foreach ($cand in @('py', 'python3', 'python')) {
-    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if (-not $cmd) { continue }
-    & $cmd.Source --version *> $null
-    if ($LASTEXITCODE -eq 0) { $py = $cmd.Source; break }
-}
-if (-not $py) { Write-Host "未找到可用的 Python（py/python3/python）"; exit 1 }
-
-$out = Join-Path $root 'runs\verify5'
+# 相对路径基于项目根解析；绝对路径原样使用
+$buildRoot = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
+# 输出目录可配置，默认与旧 runs\verify5 完全隔离（control/logs/baseline/results 全部在新目录）
+$out = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
 $ctrl = Join-Path $out 'control'
 $logs = Join-Path $out 'logs'
 $baseDir = Join-Path $out 'baseline'
-New-Item -ItemType Directory -Force -Path $ctrl, $logs, $baseDir | Out-Null
-$queueLog = Join-Path $logs 'queue.log'
 
-function Write-Queue([string]$msg) {
-    $line = '{0} {1}' -f (Get-Date -Format s), $msg
-    Add-Content -Path $queueLog -Value $line -Encoding UTF8
-    Write-Host $line
+# 输出目录规范化（绝对、折叠点段、去尾分隔符、大写）：用于单实例锁名称，
+# 相对/绝对/大小写/点段等常用写法指向同一目录时得到同一锁名
+function normPath([string]$p) {
+    $full = if ([System.IO.Path]::IsPathRooted($p)) { $p } else { Join-Path (Get-Location).Path $p }
+    return [System.IO.Path]::GetFullPath($full).TrimEnd('\', '/').ToUpperInvariant()
 }
 
 # 计划：与 verify-n-train.sh 相同顺序（detect/segment/pose/obb × v8/11/26），n 规格 batch
@@ -64,8 +57,19 @@ $planLines = @(
 )
 
 if ($Mode -eq 'plan') {
-    [System.IO.File]::WriteAllLines((Join-Path $ctrl 'plan'), $planLines)
-    Write-Host "plan written: $ctrl\plan (12 entries)"
+    New-Item -ItemType Directory -Force -Path $ctrl | Out-Null
+    # plan 写入同样持锁（名称按规范化输出路径的 SHA-256，见运行模式段）；plan 不依赖 SDK/exe/Python
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $outKey = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes((normPath $out)))).Replace('-', '') } finally { $sha.Dispose() }
+    $mutex = New-Object System.Threading.Mutex($false, ('Global\YoloROCmPulse-VerifyNWin-' + $outKey.Substring(0, 32)))
+    if (-not $mutex.WaitOne(0)) { Write-Host '另一个队列进程正在运行，退出。'; exit 0 }
+    try {
+        [System.IO.File]::WriteAllLines((Join-Path $ctrl 'plan'), $planLines)
+        Write-Host "plan written: $ctrl\plan (12 entries)"
+    } finally {
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+    }
     exit 0
 }
 
@@ -90,13 +94,112 @@ if ($Mode -eq 'status') {
     exit 0
 }
 
+# —— 以下为运行模式（会启动 GPU 训练）——
+
+# 单实例锁（等效 flock -n）：同一时刻只允许一个队列进程。名称按规范化绝对输出路径的
+# SHA-256 生成（哈希仅作路径标识）：相对/绝对、大小写、点段等常用写法指向同一目录时
+# 得到同一名称，同一实际输出不会并发；不同输出目录互不影响。持锁先于写计划与 DLL 复制，
+# 队列结束时（含异常）在 finally 中释放。plan 模式同样在锁内写 plan；status 仅读，无需持锁。
+$outNorm = normPath $out
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try { $outKey = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($outNorm))).Replace('-', '') } finally { $sha.Dispose() }
+$mutexName = 'Global\YoloROCmPulse-VerifyNWin-' + $outKey.Substring(0, 32)
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
+if (-not $mutex.WaitOne(0)) { Write-Host '另一个队列进程正在运行，退出。'; exit 0 }
+try {
+
+# 全新输出目录首次运行时 $ctrl 尚不存在，写 plan 前先确保目录存在（已持锁，finally 释放）
+New-Item -ItemType Directory -Force -Path $ctrl | Out-Null
+
+# 共同 plan 写入在锁内（与 plan 模式同一互斥），先于 DLL 复制与队列启动
 if (-not (Test-Path (Join-Path $ctrl 'plan'))) {
     [System.IO.File]::WriteAllLines((Join-Path $ctrl 'plan'), $planLines)
 }
 
-# 单实例锁（等效 flock -n）：同一时刻只允许一个队列进程
-$mutex = New-Object System.Threading.Mutex($false, 'Global\YoloROCmPulse-VerifyNWin')
-if (-not $mutex.WaitOne(0)) { Write-Host '另一个队列进程正在运行，退出。'; exit 0 }
+# ROCm/HIP DLL 环境（与 bin\WindowsEnvironment.ps1 相同内容，由构建生成；跟随所选构建目录）
+$envFile = Join-Path $buildRoot 'WindowsEnvironment.ps1'
+if (-not (Test-Path $envFile)) {
+    Write-Host "缺少环境脚本：$envFile。请先构建所选目录：cmake --preset windows -B `"$BuildDir`"; cmake --build `"$BuildDir`" --target yolo"
+    exit 1
+}
+. $envFile
+
+# yolo.exe 只取所选构建目录（与 SDK 运行时同目录，保证应用目录优先加载新 amdhip64_7.dll）；不兜底 bin\yolo.exe：bin 可能残留旧版本，混用会导致运行时错配
+$yolo = Join-Path $buildRoot 'yolo.exe'
+if (-not (Test-Path $yolo)) {
+    Write-Host "缺少 yolo.exe：$yolo。请先构建所选目录：cmake --preset windows -B `"$BuildDir`"; cmake --build `"$BuildDir`" --target yolo"
+    exit 1
+}
+$yolo = (Resolve-Path $yolo).Path
+
+# Python 解析：依次探测 py/python3/python，跳过无法执行的 Store 别名（退出码 9009）
+$py = $null
+foreach ($cand in @('py', 'python3', 'python')) {
+    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+    if (-not $cmd) { continue }
+    & $cmd.Source --version *> $null
+    if ($LASTEXITCODE -eq 0) { $py = $cmd.Source; break }
+}
+if (-not $py) { Write-Host "未找到可用的 Python（py/python3/python）"; exit 1 }
+
+New-Item -ItemType Directory -Force -Path $ctrl, $logs, $baseDir | Out-Null
+$queueLog = Join-Path $logs 'queue.log'
+
+function Write-Queue([string]$msg) {
+    $line = '{0} {1}' -f (Get-Date -Format s), $msg
+    Add-Content -Path $queueLog -Value $line -Encoding UTF8
+    Write-Host $line
+}
+
+# DLL 遮蔽绕过（详见 runs/rocm-10.2.0/ACCEPTANCE-10.2.0.md 第 0 节）：
+# System32 驱动自带 amdhip64_7.dll（10.0.3679）低于 SDK 版本（10.0.3686）时会被优先加载，
+# 导致 rocBLAS 报 hipErrorInvalidDeviceFunction:98；把 SDK 运行时复制到可执行文件目录，
+# 借应用目录优先的 DLL 搜索顺序生效。已存在的目标 DLL 必须与所选 SDK 源 DLL 的 SHA-256
+# 一致（仅用作标识，非加密用途）：不一致说明残留旧版本，先尝试替换为 SDK 版本；
+# 源/目标无法读取、复制失败或最终复核不一致均停止，不得继续混用。
+# 只有最终复核一致才报告成功；复核前不输出成功消息。
+$dllDir = Split-Path $yolo
+$dllDst = Join-Path $dllDir 'amdhip64_7.dll'
+$dllSrc = Join-Path $env:HIP_PATH 'bin\amdhip64_7.dll'
+if (-not (Test-Path -LiteralPath $dllSrc)) {
+    Write-Host "缺少 SDK 运行时源 DLL：$dllSrc，无法保证 GPU 计算使用正确版本（hipErrorInvalidDeviceFunction），停止。"
+    exit 1
+}
+try { $srcHash = (Get-FileHash -LiteralPath $dllSrc -Algorithm SHA256 -ErrorAction Stop).Hash } catch {
+    Write-Host "无法读取 SDK 源 DLL $dllSrc：$_（停止）"
+    exit 1
+}
+if (-not $srcHash) { Write-Host "SDK 源 DLL 哈希为空：$dllSrc（停止）"; exit 1 }
+$needCopy = $true
+if (Test-Path -LiteralPath $dllDst) {
+    $dstHash = $null
+    try { $dstHash = (Get-FileHash -LiteralPath $dllDst -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $dstHash = $null }
+    if ($dstHash -and ($dstHash -eq $srcHash)) {
+        $needCopy = $false
+    } else {
+        # 目标与源不一致或目标无法读取：尝试替换；替换失败即停止
+        try { Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force -ErrorAction Stop } catch {
+            Write-Host "$dllDst 与所选 SDK 版本不一致（或无法读取）且替换失败：$_（停止，不继续混用）"
+            exit 1
+        }
+    }
+} else {
+    try { Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force -ErrorAction Stop } catch {
+        Write-Host "复制 SDK amdhip64_7.dll 到 $dllDir 失败：$_（停止，不继续混用）"
+        exit 1
+    }
+}
+if ($needCopy) {
+    # 最终复核：复制/替换后必须与源一致才继续；复核失败即停止，不报告成功
+    $finalHash = $null
+    try { $finalHash = (Get-FileHash -LiteralPath $dllDst -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $finalHash = $null }
+    if (-not $finalHash -or ($finalHash -ne $srcHash)) {
+        Write-Host "$dllDst 最终复核与 SDK 源 DLL 不一致或无法读取，停止（不继续混用）"
+        exit 1
+    }
+    Write-Host "amdhip64_7.dll 已复制/替换并通过最终 SHA-256 复核：$dllDst（DLL 遮蔽绕过）"
+}
+
 Set-Content -Path (Join-Path $ctrl 'queue.pid') -Value $PID -Encoding ascii
 
 $oomPattern = 'out of memory|hipErrorOutOfMemory|memory allocation|alloc_failed|memory_error'
@@ -264,4 +367,7 @@ while ($true) {
     Start-Sleep -Seconds 90
 }
 Write-Queue 'queue drained; check .failed markers'
-$mutex.ReleaseMutex()
+} finally {
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+}

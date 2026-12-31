@@ -27,8 +27,11 @@ struct BatchPrefetch {
     mt19937 &rng; // main training RNG; only the main thread touches it
     mt19937 work; // worker-private copy; snapshotted at launch, handed back at take
     std::future<Batch> pending;
+    double workerMs = 0;
+    TrainProfile *profile;
     bool enabled;
-    BatchPrefetch(Dataset &d, mt19937 &r, bool on) : ds(d), rng(r), work(r), enabled(on) {}
+    BatchPrefetch(Dataset &d, mt19937 &r, bool on, TrainProfile *prof)
+        : ds(d), rng(r), work(r), profile(prof), enabled(on) {}
     ~BatchPrefetch() { wait(); }
     void wait() {
         if (pending.valid())
@@ -36,13 +39,27 @@ struct BatchPrefetch {
     }
     void launch(int pos, int count, int S, bool aug) {
         work = rng;
-        pending = std::async(std::launch::async,
-                             [this, pos, count, S, aug] { return ds.batch(ds.train, pos, count, S, aug, work); });
+        pending = std::async(std::launch::async, [this, pos, count, S, aug] {
+            auto start = TrainProfile::Clock::now();
+            auto b = ds.batch(ds.train, pos, count, S, aug, work);
+            if (profile)
+                workerMs = TrainProfile::since(start);
+            return b;
+        });
     }
     Batch take(int pos, int count, int S, bool aug) {
-        if (!pending.valid())
-            return ds.batch(ds.train, pos, count, S, aug, rng); // no worker in flight: stay serial
+        auto start = TrainProfile::Clock::now();
+        if (!pending.valid()) {
+            auto b = ds.batch(ds.train, pos, count, S, aug, rng);
+            if (profile)
+                profile->prepare += TrainProfile::since(start);
+            return b;
+        }
         Batch b = pending.get(); // worker errors surface where the batch would be consumed
+        if (profile) {
+            profile->wait += TrainProfile::since(start);
+            profile->prepare += workerMs;
+        }
         rng = work;              // hand back the RNG state after this batch
         return b;
     }
@@ -83,6 +100,8 @@ struct Trainer {
         require(S >= 32 && S <= 4096 && S % 32 == 0 && epochs > 0 && batch > 0 && batch <= 1024,
                 "imgsz must be a multiple of 32, batch/epochs positive");
         Dataset ds(base, data, task);
+        ds.hsvLut = a.flag("hsv_lut", false);
+        ds.uint8Input = a.flag("uint8_input", false);
         ds.hsv_h = a.real("hsv_h", ds.hsv_h);
         ds.hsv_s = a.real("hsv_s", ds.hsv_s);
         ds.hsv_v = a.real("hsv_v", ds.hsv_v);
@@ -105,9 +124,28 @@ struct Trainer {
         float frac = a.real("fraction", 1);
         require(frac > 0 && frac <= 1, "fraction must be in (0,1]");
         ds.train.resize(max<size_t>(1, round(ds.train.size() * frac)));
+        if (!only && a.flag("async_upload", false))
+            ds.enableAsyncUpload(batch, S);
+        int workers = a.integer("loader_workers", 0);
+        require(workers >= 0, "loader_workers must be nonnegative");
+        if (!only)
+            ds.configureLoader(min({workers, batch, int(ds.train.size())}), a.flag("cache_labels", false));
         auto sortedTrain = ds.train;
         mt19937 rng(seed);
         Graph g(dev, seed);
+        g.groupedSplitK = a.flag("grouped_split_k", false);
+        g.batchedGemm = a.flag("batched_gemm", g.groupedSplitK);
+        g.parallelBN = a.flag("parallel_bn", false);
+        g.ampBackward = a.flag("amp_backward", false);
+        g.splitKBudget = a.integer("split_k_budget", 0);
+        require(g.splitKBudget >= 0, "split_k_budget must be nonnegative");
+        g.splitK = a.flag("split_k", g.groupedSplitK || g.splitKBudget > 0);
+        g.cacheWeights = a.flag("cache_weights", false);
+        g.directGrad = a.flag("direct_grad", false);
+        g.conv3x3 = a.flag("conv3x3", false);
+        g.reuseWorkspace = a.flag("reuse_workspace", false);
+        g.spatial3x3 = a.flag("spatial3x3", false);
+        g.miopenConv = a.flag("miopen_conv", false);
         Network net(g, arch, ds.nc, ds.nk, ds.dim);
         g.begin(false);
         auto init = g.tensor(1, 3, 64, 64, false);
@@ -143,6 +181,7 @@ struct Trainer {
         require(set<Str>{"true", "false", "fp16", "fp32", "bf16", "1", "0"}.contains(amp), "unsupported amp");
         int precision = amp == "true" || amp == "fp16" || amp == "1" ? 16 : amp == "bf16" ? 17 : 0;
         Loss loss{g, ds};
+        loss.parallelTal = a.flag("parallel_tal", false);
         loss.dlog = a.real("dlog", 1);
         loss.dgrad = a.real("dgrad", .5);
         loss.dlam = a.real("dlam", 1);
@@ -227,6 +266,7 @@ struct Trainer {
         if (autoOpt)
             optimizer = iterations > 10000 ? "MuSGD" : "AdamW";
         Optimizer opt(g, optimizer, a.flag("ema", true));
+        opt.graphNorm = a.flag("hip_graph", false);
         // Upstream MuSGD: lr*3 on head cv3/one2one_cv3 and segment proto params (trainer.py:1283-1293).
         if (opt.kind == "MuSGD" && net.headIndex >= 0) {
             Str hp = "model." + to_string(net.headIndex) + ".";
@@ -299,6 +339,24 @@ struct Trainer {
         if (csv.tellp() == 0)
             csv << "epoch,steps,lr,train_loss,val_loss," << Metrics(ds).label()
                 << ",grad_norm,positives,seconds,used_MiB" << endl;
+        std::ofstream timings, hashes, layers;
+        auto openReport = [&](std::ofstream &out, Str file, Str header) {
+            out.open(dir / file, resume ? std::ios::app : std::ios::out);
+            require(out.good(), "cannot open " + file);
+            if (out.tellp() == 0)
+                out << header << endl;
+        };
+        if (a.flag("profile", false))
+            openReport(timings, "profile.csv",
+                       "epoch,batches,images,train_ms,images_per_s,data_prepare_ms,prefetch_wait_ms,"
+                       "image_h2d_ms,forward_ms,loss_total_ms,tal_ms,backward_ms,optimizer_ema_ms,val_ms,save_ms");
+        if (a.flag("check_data", false))
+            openReport(hashes, "batches.csv", "epoch,batch,images,objects,pixels,gt,dense,masks,owner");
+        int sampleEvery = a.integer("profile_layers", 0);
+        require(sampleEvery >= 0, "profile_layers must be nonnegative");
+        if (sampleEvery)
+            openReport(layers, "layers.csv",
+                       "epoch,batch,name,kind,n,channels,height,width,out_channels,kernel,stride,forward_ms,backward_ms");
         // NaN recovery retry (upstream trainer.py:1144 _handle_nan_recovery): a non-finite
         // loss/gradient throws NonfiniteLoss; reload last.ckpt (weights+EMA+optimizer) and
         // retry the same epoch, max 3 attempts; first epoch / missing ckpt cannot recover.
@@ -312,7 +370,9 @@ struct Trainer {
                     // and destroys the pending future, freeing an unconsumed batch or discarding
                     // its stored exception (only take()'s get() rethrows), before recovery
                     // reshuffles the dataset.
-                    BatchPrefetch prefetch(ds, rng, a.flag("prefetch", false));
+                    TrainProfile statsGPU;
+                    auto *prof = timings.is_open() ? &statsGPU : nullptr;
+                    BatchPrefetch prefetch(ds, rng, a.flag("prefetch", false), prof);
                     auto started = std::chrono::steady_clock::now();
                     ds.train = sortedTrain;
                     std::shuffle(ds.train.begin(), ds.train.end(), rng);
@@ -342,13 +402,32 @@ struct Trainer {
                         if (prefetch.enabled && i + 1 < nb)
                             // Prepare the next batch now so its CPU work overlaps this batch's GPU work.
                             prefetch.launch(pos + batch, batch, S, aug);
-                        g.begin(true);
+                        g.begin(true, sampleEvery && i % sampleEvery == 0);
                         loss.scale = opt.scale = state.lossScale;
-                        auto p = net.forward(b.input(g));
-                        auto report = loss.compute(p, b);
+                        auto *span = prof ? prof->begin(TrainProfile::Upload) : nullptr;
+                        auto input = b.input(g);
+                        if (prof)
+                            span->stop.record();
+                        if (hashes.is_open()) {
+                            // Compare actual normalized device inputs for both upload formats.
+                            b.pixels = readgpu(input.x, input.size());
+                            checkBatch(hashes, ep + 1, i + 1, b);
+                        }
+                        if (prof)
+                            span = prof->begin(TrainProfile::Forward);
+                        auto p = net.forward(input);
+                        if (prof)
+                            span->stop.record();
+                        auto report = loss.compute(p, b, prof);
                         trainLoss += report.value * b.n;
                         positives += report.positives;
+                        if (prof)
+                            span = prof->begin(TrainProfile::Backward);
                         g.back();
+                        if (prof)
+                            span->stop.record();
+                        if (g.traceLayers)
+                            TrainProfile::writeLayers(layers, g, ep + 1, i + 1);
                         auto now = std::chrono::steady_clock::now();
                         if (!i || now - lastPrint > std::chrono::seconds(45) || i + 1 == nb) {
                             syncGPU();
@@ -368,7 +447,11 @@ struct Trainer {
                         if (accum >= effAc || i + 1 == nb) {
                             // Local simplification: lr ramp instead of upstream per-group bias_lr ramp.
                             opt.lr = lr * min(1.f, float(ep * nb + i + 1) / max(1.f, warm));
+                            if (prof)
+                                span = prof->begin(TrainProfile::OptimizerEMA);
                             float gn = opt.step(accum);
+                            if (prof)
+                                span->stop.record();
                             accum = 0;
                             if (gn < 0) {
                                 state.lossScale = max(1.f, state.lossScale / 2);
@@ -382,6 +465,11 @@ struct Trainer {
                         }
                     }
                     syncGPU();
+                    double trainMs = TrainProfile::since(started);
+                    if (prof)
+                        prof->collect();
+                    if (hashes.is_open())
+                        hashes.flush();
                     require(updates > 0, "no successful update");
                     trainLoss /= ds.train.size();
                     norm /= updates;
@@ -389,6 +477,7 @@ struct Trainer {
                          << " grad_norm=" << norm << " steps=" << opt.steps << " positives=" << positives << endl;
                     pair<double, double> stats = {trainLoss, 0};
                     if (val) {
+                        auto valStart = TrainProfile::Clock::now();
                         opt.swapEMA();
                         try {
                             stats = validate();
@@ -397,6 +486,7 @@ struct Trainer {
                             throw;
                         }
                         opt.swapEMA();
+                        statsGPU.validation = TrainProfile::since(valStart);
                     }
                     float fitness = val ? (task == "depth" ? stats.second : -stats.second) : trainLoss;
                     bool improved = fitness < state.best;
@@ -411,15 +501,19 @@ struct Trainer {
                     rr << rng;
                     state.rng = rr.str();
                     if (save) {
+                        auto saveStart = TrainProfile::Clock::now();
                         auto wd = dir / "weights";
                         checkpoint::save(wd / "last.ckpt", g, state, true);
                         if (improved)
                             checkpoint::save(wd / "best.safetensors", g, state, false);
                         if (period > 0 && state.epoch % period == 0)
                             checkpoint::save(wd / ("epoch" + to_string(state.epoch) + ".ckpt"), g, state, true);
+                        statsGPU.checkpoint = TrainProfile::since(saveStart);
                     }
                     const auto used = gpu::usedMiB();
                     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                    if (prof)
+                        prof->write(timings, ep + 1, nb, int(ds.train.size()), trainMs);
                     csv << ep + 1 << "," << opt.steps << "," << opt.lr << "," << trainLoss << ",";
                     if (val)
                         csv << stats.first;

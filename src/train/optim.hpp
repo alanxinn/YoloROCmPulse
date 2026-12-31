@@ -6,6 +6,9 @@ struct Optimizer {
     int steps = 0;
     float lr = .001f, momentum = .937f, decay = .0005f, clip = 10, scale = 1, emaDecay = .9999f;
     bool ema = true;
+    bool graphNorm = false;
+    unique_ptr<gpu::LaunchGraph> normGraph;
+    float *normOutput = nullptr, capturedInv = 0;
     Optimizer(Graph &g, Str name, bool ema) : g(g), kind(name), ema(ema) {
         if (kind == "auto")
             kind = "AdamW";
@@ -24,12 +27,12 @@ struct Optimizer {
     }
     void swapEMA() {
         if (ema)
-            for (auto &[k, p] : g.params)
+            for (auto &[k, p] : g.params) {
                 swap(p.t.x, p.ema);
+                p.packedMode = 0;
+            }
     }
-    float step(int accum) {
-        float *stats = g.tmp.alloc(1, true);
-        float inv = 1 / (scale * accum);
+    void emitNorm(float *stats, float inv, gpu::Stream stream) {
         for (auto &[k, p] : g.params)
             if (p.t.g && !p.frozen) {
                 auto t = p.t;
@@ -48,8 +51,29 @@ struct Optimizer {
                     if (j == 0)
                         gpu::addAtomic(stats, a[0]);
                 };
-                gpu::runBlocks(groups, reduce);
+                gpu::runBlocks(groups, reduce, stream);
             }
+    }
+    float step(int accum) {
+        float inv = 1 / (scale * accum);
+        float *stats;
+        if (graphNorm) {
+            if (!normOutput)
+                normOutput = g.persistent.alloc(1);
+            stats = normOutput;
+            gpu::zeroAsync(stats, 1);
+            // Parameter gradients and the freeze set are fixed after optimizer
+            // construction. Loss scaling and warmup can change the multiplier.
+            if (!normGraph || capturedInv != inv) {
+                normGraph = make_unique<gpu::LaunchGraph>();
+                normGraph->capture([&](gpu::Stream stream) { emitNorm(stats, inv, stream); });
+                capturedInv = inv;
+            }
+            normGraph->launch();
+        } else {
+            stats = g.tmp.alloc(1, true);
+            emitNorm(stats, inv, nullptr);
+        }
         float norm = sqrtf(readgpu(stats, 1)[0]);
         if (!std::isfinite(norm)) {
             if (scale <= 1)
@@ -64,6 +88,7 @@ struct Optimizer {
         for (auto &[k, p] : g.params) {
             if (p.frozen)
                 continue;
+            p.packedMode = 0;
             T t = p.t;
             float wd = p.decay ? decay : 0, *m = p.m, *v = p.v, *e = p.ema, rate = lr * p.lrScale;
             // Upstream MuSGD applies muon to matrices with ndim in {2, 4} (optim/muon.py).

@@ -1,7 +1,9 @@
 #pragma once
+#include "detect_tal.hpp"
 
 inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Batch &batch, Object *gt,
-                         float *masks, float *owner, float *loss, bool one, float factor) {
+                         float *masks, float *owner, float *loss, bool one, float factor, TrainProfile *profile) {
+    auto *timer = profile ? profile->begin(TrainProfile::Tal) : nullptr;
     int S = batch.S, B = batch.n, M = batch.gt.size(), C = data.nc, R = pred.one.empty() ? 16 : 1;
     bool rot = data.task == "obb", pose = data.task == "pose", seg = data.task == "segment";
     int A = xs[0].hw() + xs[1].hw() + xs[2].hw(), N = B * A, K = one ? 1 : 10, nk = data.nk, dim = data.dim;
@@ -10,10 +12,11 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
     run(N, GPU_LAMBDA(int i) { boxes[i] = grid.decode(i / A, i % A); });
     bool maskRank = seg && R == 1;
     int candidates = maskRank ? (one ? 21 : 30) : K;
-    auto cand = g.tmp.alloc(max(1, M * candidates), true),
-         overlaps = g.tmp.alloc(max(1, M * candidates), true);
-    float *ids = g.tmp.alloc(max(1, M * K), true), *scores = g.tmp.alloc(max(1, M * K), true);
-    float *quality = g.tmp.alloc(max(1, M * K), true);
+    bool fast = parallelTal && data.task == "detect";
+    auto cand = maskRank ? g.tmp.alloc(max(1, M * candidates)) : nullptr;
+    auto overlaps = maskRank ? g.tmp.alloc(max(1, M * candidates)) : nullptr;
+    float *ids = g.tmp.alloc(max(1, M * K)), *scores = g.tmp.alloc(max(1, M * K));
+    float *quality = g.tmp.alloc(max(1, M * K));
     // Pose level_range gate: finest/coarsest pyramid strides taken from the grid (upstream compares the anchor
     // stride to s.min()/s.max() over all levels rather than hardcoding 8/32). Integer division matches the
     // kernel's stride = S / t.w exactly.
@@ -22,10 +25,15 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
     // Upstream TaskAlignedAssigner.widen_thin_boxes inputs: per-level strides derived from the grid (same integer
     // division as the kernel's stride = S / t.w), stride_val = the second level's stride, and reach = the DFL
     // span 2*(reg_max-1) (30 for heads without DFL, which also cut long boxes on fine levels).
-    int s0 = S / xs[0].w, s1 = S / xs[1].w, s2 = S / xs[2].w, strideVal = s1, reach = R > 1 ? 2 * (R - 1) : 30;
+    int s0 = S / xs[0].w, s1 = S / xs[1].w, s2 = S / xs[2].w, reach = R > 1 ? 2 * (R - 1) : 30;
     // Task-aligned positive selection. Decode once and rank across all pyramid levels.
-    run(
-        M, GPU_LAMBDA(int m) {
+    if (fast) {
+        if (one)
+            detectTopK<1>(grid, boxes, gt, M, ids, scores, quality);
+        else
+            detectTopK<10>(grid, boxes, gt, M, ids, scores, quality);
+    } else {
+        run(M, GPU_LAMBDA(int m) {
             const Object &o = gt[m];
             float top[30] = {}, ov[30] = {};
             int ind[30] = {};
@@ -39,16 +47,9 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
             // centers miss the box), widen both sides up to floor = max(minStride*1.001, stride_val), and gate
             // candidates to stride >= minStride (0 when the box was not widened). The widened box is used for
             // the in-box test only; IoU/overlap keep the original box (upstream widens a copy).
-            float shortSide = fminf(o.w, o.h), longSide = fmaxf(o.w, o.h);
-            int minStride = s0;
-            if (longSide > reach * s0 && shortSide > s1 / 3.f)
-                minStride = s1;
-            if (longSide > reach * s1 && shortSide > s2 / 3.f)
-                minStride = s2;
-            float floorSide = fmaxf(minStride * 1.001f, (float)strideVal);
-            if (shortSide >= floorSide)
-                minStride = 0;
-            float ww = fmaxf(o.w, floorSide), hh = fmaxf(o.h, floorSide);
+            auto gate = talBounds(o, s0, s1, s2, reach);
+            int minStride = gate.minStride;
+            float ww = gate.w, hh = gate.h;
             bool anyGated = false;
             if (pose && R == 1) {
                 // Upstream PoseTaskAlignedAssigner.select_candidates_in_gts: an anchor passes the level_range
@@ -139,6 +140,7 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 scores[m * K + k] = top[k] * best / (top[0] + 1e-9f);
             }
         });
+    }
     if (maskRank && M) {
         T proto = pred.proto;
         int H = proto.hw();
@@ -200,12 +202,30 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
             });
     }
     float *match = g.tmp.alloc(N), *weight = g.tmp.alloc(N), *sum = g.tmp.alloc(2, true);
+    gpu::RankedIndex *winners = nullptr;
+    if (fast && M) {
+        // Scatter only selected candidates to their image's anchor range.
+        // Equal quality keeps the first GT, as in the serial strict > comparison.
+        winners = reinterpret_cast<gpu::RankedIndex *>(g.tmp.alloc(size_t(N) * 2, true));
+        run(M * K, GPU_LAMBDA(int q) {
+            if (scores[q] > 0 && quality[q] > 0)
+                gpu::rankAtomic(winners + gt[q / K].b * A + int(ids[q]), quality[q], q);
+        });
+    }
     run(
         N, GPU_LAMBDA(int i) {
             int b = i / A, j = i % A, ix = -1;
             float hi = 0, val = 0;
-            for (int m = 0; m < M; m++)
-                if (gt[m].b == b)
+            if (winners) {
+                int q = gpu::rankedIndex(winners[i]);
+                if (q >= 0) {
+                    ix = q / K;
+                    val = scores[q];
+                }
+            } else {
+                for (int m = 0; m < M; m++) {
+                    if (gt[m].b != b)
+                        continue;
                     for (int k = 0; k < K; k++) {
                         int q = m * K + k;
                         if (int(ids[q]) == j && scores[q] > 0 && quality[q] > hi) {
@@ -214,6 +234,8 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                             val = scores[q];
                         }
                     }
+                }
+            }
             match[i] = ix;
             weight[i] = val;
             if (ix >= 0) {
@@ -222,6 +244,8 @@ inline void Loss::branch(const vector<T> &xs, const Predictions &pred, const Bat
                 gpu::addAtomic(loss + 1, 1.f);
             }
         });
+    if (timer)
+        timer->stop.record();
     float ag = angleGain;
     float cls = clsGain * factor, bg = boxGain * factor, dfl = dflGain * factor, pg = poseGain * factor,
           kg = kobj * factor, mul = scale;

@@ -102,6 +102,8 @@ inline State load(fs::path file, Graph *g = nullptr, bool full = true) {
             f.read((char *)v.data(), 4ull * a.size);
             writegpu(a.ptr, v);
         }
+    if (g)
+        g->invalidateWeights();
     return s;
 }
 } // namespace checkpoint

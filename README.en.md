@@ -16,7 +16,33 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 
 Tasks include detection, instance segmentation, pose, oriented boxes and classification, plus semantic segmentation and depth for YOLO26. Use `model=*.yaml` for random initialization. Resume with `model=.../last.ckpt resume=True`. Common options include `imgsz`, `batch`, `optimizer`, `amp`, `project` and `name`.
 
-`prefetch=True` prepares the next batch on the CPU (image IO, decode, augmentation) in a background thread, overlapping it with the current batch's GPU forward/backward to cut training time. The first batch is always built synchronously; at most one batch is prepared in the background at any time, and a single-batch dataset never uses a background worker. The extra host memory is about one in-flight batch of pixels and labels (pixels: `batch*3*imgsz*imgsz*4` bytes). It is off by default, keeping the serial path; when enabled, it does not change training parameters, precision settings, or the augmentation RNG draw sequence. To compare, run identical settings with and without `prefetch` and check the `seconds` column in `results.csv` or `images/s` in the log. The speedup has not been measured in this repository.
+Training prefetches one batch on the CPU while the GPU processes the current batch. The first batch is prepared synchronously. Set `prefetch=False` to disable background preparation.
+
+### Training throughput
+
+Training enables `prefetch`, `cache_labels`, `hsv_lut`, `uint8_input`, `async_upload`, `batched_gemm`, `parallel_tal`, `parallel_bn`, `split_k`, `grouped_split_k`, `cache_weights`, `direct_grad`, `conv3x3`, `spatial3x3` and `reuse_workspace` by default. `amp_backward`, `hip_graph`, `miopen_conv` and diagnostics are off. `split_k_budget` defaults to 0. Disabling byte input also disables asynchronous uploads. Disabling `conv3x3` disables `spatial3x3`. CLI and `cfg` overrides are reflected in `args.yaml` or `resume.yaml`. Standalone validation keeps its existing defaults.
+
+`loader_workers=8` creates a persistent pool to read, decode and augment images within a training batch. Set it to 0 to disable the pool. The pool is capped by the batch size and training set size. `workers` defaults to 8 for OpenCV. The training batch size still defaults to 16. Augmentation parameters are drawn in sample order and annotations are merged in that order.
+
+`cache_labels=True` caches parsed training annotations in memory for detection, instance segmentation, pose and oriented boxes. Missing files are cached as empty annotations. Restart training after editing label files.
+
+Use `tools/train-speed.ps1 -Compare pipeline -Images 128 -Batch 4 -LoaderWorkers 4 -Repeat 2` to benchmark prefetch and batched GEMM, then add parallel loading, label caching and parallel TAL in turn. Use `-CheckData` to compare augmented inputs or `-ProfileStages` to inspect stage times in separate diagnostic runs.
+
+For large feature maps, `parallel_bn=True` distributes training BatchNorm reductions across blocks and `split_k=True` partitions the spatial reduction for convolution weight gradients. With FP16 or BF16, `amp_backward=True` reuses packed inputs and weights for backward GEMMs with FP32 accumulation. This can save memory but may reduce throughput. Parallel BatchNorm and Split-K are enabled by default. Mixed backward is off.
+
+Use `tools/train-speed.ps1 -Compare split -Images 128 -Batch 4 -Repeat 2` to add the three options in sequence to the fully enabled data pipeline. `-Compare gpu` tests parallel BatchNorm and mixed backward separately and together. Compare optimizer steps, overflows and loss alongside throughput.
+
+### Larger COCO benchmarks
+
+Use `tools/train-speed.ps1 -Compare tune -Images 5000 -Epochs 1 -SkipEpochs 0 -LoaderWorkers 8` to sweep batch sizes, then compare loader counts at the fastest size. The script checks for missing or duplicate images. See `tuning.csv` for raw results and `ranking.csv` for median throughput without AMP overflows. Batch size affects optimizer step counts and normalization statistics.
+
+At a fixed batch size, `-Compare stages` starts with the parallel BN and split-K configuration. The next group enables HSV lookup tables (`hsv_lut`), byte images with GPU normalization (`uint8_input`), and reuse of packed weights during gradient accumulation (`cache_weights`). The third group adds double-buffered pinned uploads (`async_upload`), direct writes to private Conv–BN intermediate gradients (`direct_grad`), and specialized 3×3 expansion and gradient kernels (`conv3x3`). The last group adds HIP graph replay for gradient norm reductions (`hip_graph`).
+
+Use `-Compare native` to test MIOpen 3×3 convolution plans at the third group's settings. `miopen_conv` uses native FP32 backward convolutions with the existing AMP forward path, or native forward and backward in FP32 training. Mixed backward takes precedence. Inspect `NativeFallbacks` for unavailable plans. For separate diagnostics, `-LayerInterval 100` (`profile_layers=100`) samples convolution and BatchNorm forward/backward times in `layers.csv`. Each sampled batch adds one synchronization.
+
+Use `-Compare hotspots` to start from the third group, enable `reuse_workspace`, then add `spatial3x3`. The first option increases convolution scratch space from 64 to 144 MiB and reuses it for packed forward inputs during FP32 backward training. Inputs needed for mixed backward or exceeding the workspace capacity keep private storage. The second option converts each source pixel once for stride-one 3×3 convolutions and unrolls the matching gradient gather.
+
+Use `-Compare weightgrad -SplitKBudget 64` to compare the spatial configuration with grouped weight gradients, then add a limit on partial matrices. Turning off either `split_k` or `batched_gemm` disables `grouped_split_k`. Grouping batches images and spatial slices in one rocBLAS call per tile when supported. Check `GroupedFallbacks` for unsupported calls. When Split-K is enabled, a positive `split_k_budget` caps the number of partial matrices across a tile, retaining at least one per image. Zero leaves the original slicing unchanged. Changing the slice count can affect floating-point rounding.
 
 ## Full dataset validation
 

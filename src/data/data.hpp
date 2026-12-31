@@ -1,6 +1,8 @@
 #pragma once
 #include "core/graph.hpp"
 #include "data/paths.hpp"
+#include "data/loader.hpp"
+#include <array>
 #include "io/image.hpp"
 #include "io/yaml.hpp"
 
@@ -19,22 +21,66 @@ struct Object {
 struct Batch {
     int n, S;
     V pixels, dense, masks, owner;
+    vector<uint8_t> pixels8;
+    gpu::ImageStaging *staging = nullptr;
     vector<Object> gt;
     T input(Graph &g) const {
         auto t = g.tensor(n, 3, S, S, false);
-        writegpu(t.x, pixels);
+        if (!staging && pixels8.empty()) {
+            writegpu(t.x, pixels);
+            return t;
+        }
+        // Each HWC image is followed by a byte indicating whether BGR is kept.
+        const uint8_t *src;
+        if (staging)
+            src = staging->upload(size_t(n) * (3 * S * S + 1));
+        else {
+            auto buf = reinterpret_cast<uint8_t *>(g.tmp.alloc((pixels8.size() + 3) / 4));
+            gpu::uploadBytes(buf, pixels8.data(), pixels8.size());
+            src = buf;
+        }
+        const float *lut = g.normalizationTable();
+        int plane = S * S;
+        run(n * plane, GPU_LAMBDA(int i) {
+            int image = i / plane, p = i % plane;
+            auto row = src + size_t(image) * (3 * plane + 1);
+            int first = row[3 * plane] ? 0 : 2;
+            int dst = image * 3 * plane + p;
+            t.x[dst] = lut[row[3 * p + first]];
+            t.x[dst + plane] = lut[row[3 * p + 1]];
+            t.x[dst + 2 * plane] = lut[row[3 * p + 2 - first]];
+        });
         return t;
     }
 };
 struct Item {
     fs::path file;
-    int label = -1;
+    int label = -1, cacheIndex = -1;
 };
 struct Dataset {
     Str task;
     fs::path root;
     int nc = 0, nk = 17, dim = 3;
     YAML::Node cfg;
+    Str masksDir;
+    bool hsvLut = false, uint8Input = false;
+    std::array<unique_ptr<gpu::ImageStaging>, 2> staging;
+    void enableAsyncUpload(int batch, int S) {
+        uint8Input = true;
+        size_t bytes = min(size_t(batch), train.size()) * (3 * S * S + 1);
+        for (auto &slot : staging)
+            slot = make_unique<gpu::ImageStaging>(bytes);
+    }
+    struct Label {
+        int cls;
+        V values;
+    };
+    struct LabelSlot {
+        std::once_flag loaded;
+        vector<Label> labels;
+    };
+    unique_ptr<LabelSlot[]> labelCache;
+    unique_ptr<ImageLoader> loader;
     vector<Item> train, val;
     vector<int> flip;
     int lut[256];
@@ -79,6 +125,8 @@ struct Dataset {
                 for (auto f : flip)
                     require(f >= 0 && f < nk, "bad flip index");
             }
+            if (task == "semantic")
+                masksDir = cfg["masks_dir"].as<Str>("masks");
             depthScale = cfg["depth_scale"].as<float>(1000);
             for (int i = 0; i < 256; i++)
                 lut[i] = cfg["label_mapping"] ? 255 : i;
@@ -124,41 +172,61 @@ struct Dataset {
                     items.push_back({e.path(), c});
             }
     }
-    void sample(Item item, int b, Batch &out, cv::Mat &canvas, int side, int ox, int oy, bool aug,
-                mt19937 &rng) {
-        int S = out.S;
+    void configureLoader(int workers, bool cacheLabels) {
+        if (workers > 0)
+            loader = make_unique<ImageLoader>(workers);
+        if (cacheLabels && (task == "detect" || task == "pose" || task == "obb" || task == "segment")) {
+            labelCache = make_unique<LabelSlot[]>(train.size());
+            for (int i = 0; i < int(train.size()); ++i)
+                train[i].cacheIndex = i; // Travels with the item through epoch shuffles.
+        }
+    }
+    vector<Label> readLabels(const Item &item) const {
+        vector<Label> labels;
+        auto path = dataset::labelPath(item.file, "labels", ".txt");
+        std::ifstream f(path);
+        Str line;
+        while (getline(f, line)) {
+            std::istringstream is(line);
+            int cls;
+            if (!(is >> cls))
+                continue;
+            require(cls >= 0 && cls < nc, "invalid class " + paths::utf8(path));
+            V v;
+            float u;
+            while (is >> u) {
+                require(std::isfinite(u), "nonfinite label");
+                v.push_back(u);
+            }
+            if (task == "segment" || task == "obb" || (task == "detect" && v.size() > 4))
+                require(v.size() >= 6 && v.size() % 2 == 0, "invalid polygon " + paths::utf8(path));
+            else
+                require(v.size() == 4 + (task == "pose" ? nk * dim : 0), "label shape " + paths::utf8(path));
+            labels.push_back({cls, std::move(v)});
+        }
+        return labels;
+    }
+
+    struct Tile {
+        const Item *item = nullptr;
+        int side = 0, ox = 0, oy = 0;
+        bool mirror = false, flipv = false, affine = false;
+        float zoom = 1;
+        cv::Matx33f M;
+    };
+    // Draw in the original sample order, including perspective retries. Workers
+    // never touch the RNG, even when mosaic selects the same image twice.
+    Tile planTile(const Item &item, int side, int ox, int oy, bool aug, mt19937 &rng) const {
         auto uniform = [&]() { return std::generate_canonical<float, 24>(rng); };
         bool mirror = aug && uniform() < fliplr && (task != "pose" || !flip.empty());
         // Upstream RandomFlip(direction="vertical", p=flipud, flip_idx) (augment.py:1476); pose without flip_idx
         // disables both flips (augment.py:2857-2860). Draw taken only when flipud > 0 so the default RNG stream is
         // unchanged (bit-identical reproduction when the feature is off).
         bool flipv = flipud > 0 && aug && uniform() < flipud && (task != "classify") && (task != "pose" || !flip.empty());
-        cv::Mat im = io::readImage(item.file);
-        require(!im.empty(), "invalid image " + paths::utf8(item.file));
-        if (mirror)
-            cv::flip(im, im, 1);
-        if (flipv)
-            cv::flip(im, im, 0);
-        float sc = side / float(max(im.rows, im.cols));
-        int W = max(1, int(round(im.cols * sc))), H = max(1, int(round(im.rows * sc)));
-        if (task == "classify")
-            W = H = side;
-        int L = ox + (side - W) / 2, U = oy + (side - H) / 2;
-        cv::Rect roi(L, U, W, H);
-        cv::resize(im, canvas(roi), {W, H});
         // Mosaic tiles use independent local transforms. Share the matrix and output extent with dense targets.
         bool affine = aug && task != "classify" && (degrees || translate || scale || shear || perspective);
         cv::Matx33f M = cv::Matx33f::eye();
         float zoom = 1;
-        auto warp = [&](const cv::Mat &src, int interpolation, cv::Scalar border) {
-            cv::Mat dst;
-            if (perspective)
-                cv::warpPerspective(src, dst, M, {side, side}, interpolation, cv::BORDER_CONSTANT, border);
-            else
-                cv::warpAffine(src, dst, cv::Mat(M).rowRange(0, 2), {side, side}, interpolation,
-                               cv::BORDER_CONSTANT, border);
-            return dst;
-        };
         if (affine) {
             cv::Matx33f C = cv::Matx33f::eye(), P = cv::Matx33f::eye(), R = cv::Matx33f::eye(),
                        Sh = cv::Matx33f::eye(), T = cv::Matx33f::eye();
@@ -191,6 +259,36 @@ struct Dataset {
                 T(0, 2) = T(1, 2) = side / 2.f;
             }
             M = T * Sh * R * P * C;
+        }
+        return {&item, side, ox, oy, mirror, flipv, affine, zoom, M};
+    }
+    void sample(const Tile &tile, int b, Batch &out, V &denseTargets, cv::Mat &canvas) const {
+        const auto &[source, side, ox, oy, mirror, flipv, affine, zoom, M] = tile;
+        const Item &item = *source;
+        int S = out.S;
+        cv::Mat im = io::readImage(item.file);
+        require(!im.empty(), "invalid image " + paths::utf8(item.file));
+        if (mirror)
+            cv::flip(im, im, 1);
+        if (flipv)
+            cv::flip(im, im, 0);
+        float sc = side / float(max(im.rows, im.cols));
+        int W = max(1, int(round(im.cols * sc))), H = max(1, int(round(im.rows * sc)));
+        if (task == "classify")
+            W = H = side;
+        int L = ox + (side - W) / 2, U = oy + (side - H) / 2;
+        cv::Rect roi(L, U, W, H);
+        cv::resize(im, canvas(roi), {W, H});
+        auto warp = [&](const cv::Mat &src, int interpolation, cv::Scalar border) {
+            cv::Mat dst;
+            if (perspective)
+                cv::warpPerspective(src, dst, M, {side, side}, interpolation, cv::BORDER_CONSTANT, border);
+            else
+                cv::warpAffine(src, dst, cv::Mat(M).rowRange(0, 2), {side, side}, interpolation,
+                               cv::BORDER_CONSTANT, border);
+            return dst;
+        };
+        if (affine) {
             cv::Mat region = canvas(cv::Rect(ox, oy, side, side));
             warp(region, cv::INTER_LINEAR, cv::Scalar::all(114)).copyTo(region);
         }
@@ -207,12 +305,12 @@ struct Dataset {
             y = (M(1, 0) * u + M(1, 1) * v + M(1, 2)) / w + oy;
         };
         if (item.label >= 0) {
-            out.dense[b] = item.label;
+            denseTargets[b] = item.label;
             return;
         }
         if (task == "semantic" || task == "depth") {
             bool dep = task == "depth";
-            fs::path p = dataset::labelPath(item.file, dep ? "depth" : cfg["masks_dir"].as<Str>("masks"), ".png");
+            fs::path p = dataset::labelPath(item.file, dep ? "depth" : masksDir, ".png");
             auto mask = io::readImage(p, cv::IMREAD_UNCHANGED);
             require(!mask.empty() && mask.type() == (dep ? CV_16UC1 : CV_8UC1),
                     "invalid target " + paths::utf8(p));
@@ -228,26 +326,23 @@ struct Dataset {
                         dep ? mask.at<uint16_t>(r, c) / depthScale : lut[mask.at<unsigned char>(r, c)];
             if (affine)
                 target = warp(target, cv::INTER_NEAREST, pad);
-            cv::Mat dense(S, S, CV_32F, out.dense.data() + size_t(b) * S * S);
+            cv::Mat dense(S, S, CV_32F, denseTargets.data() + size_t(b) * S * S);
             target.copyTo(dense(cv::Rect(ox, oy, side, side)));
             return;
         }
-        auto path = dataset::labelPath(item.file, "labels", ".txt");
-        std::ifstream f(path);
-        Str line;
-        while (getline(f, line)) {
-            std::istringstream is(line);
+        vector<Label> uncached;
+        const vector<Label> *labels = &uncached;
+        if (item.cacheIndex >= 0) {
+            auto &slot = labelCache[item.cacheIndex];
+            std::call_once(slot.loaded, [&] { slot.labels = readLabels(item); });
+            labels = &slot.labels;
+        } else
+            uncached = readLabels(item);
+        for (const auto &label : *labels) {
             Object o;
             o.b = b;
-            if (!(is >> o.cls))
-                continue;
-            require(o.cls >= 0 && o.cls < nc, "invalid class " + paths::utf8(path));
-            V v;
-            float u;
-            while (is >> u) {
-                require(std::isfinite(u), "nonfinite label");
-                v.push_back(u);
-            }
+            o.cls = label.cls;
+            const auto &v = label.values;
             auto clip = [&](float &x, float &y) {
                 x = std::clamp(x, float(ox), float(ox + side));
                 y = std::clamp(y, float(oy), float(oy + side));
@@ -256,7 +351,6 @@ struct Dataset {
                 return w > 2 && h > 2 && w * h > threshold * area * zoom * zoom;
             };
             if (task == "segment" || task == "obb" || (task == "detect" && v.size() > 4)) {
-                require(v.size() >= 6 && v.size() % 2 == 0, "invalid polygon " + paths::utf8(path));
                 vector<cv::Point2f> pts;
                 vector<cv::Point> poly;
                 float x0 = S, y0 = S, x1 = 0, y1 = 0;
@@ -315,7 +409,6 @@ struct Dataset {
                     }
                 }
             } else {
-                require(v.size() == 4 + (task == "pose" ? nk * dim : 0), "label shape " + paths::utf8(path));
                 o.x = X(v[0]);
                 o.y = Y(v[1]);
                 o.w = W * v[2];
@@ -363,26 +456,112 @@ struct Dataset {
     Batch batch(const vector<Item> &list, int pos, int count, int S, bool aug, mt19937 &rng) {
         int n = min(count, int(list.size()) - pos);
         Batch out{n, S};
-        out.pixels.resize(size_t(n) * 3 * S * S);
+        if (staging[0] && &list == &train) {
+            // At most one batch is prefetched. The previous user of this
+            // slot has completed its blocking loss readback before reuse.
+            out.staging = staging[(pos / count) % 2].get();
+            require(size_t(n) * (3 * S * S + 1) <= out.staging->capacity, "image staging too small");
+        } else if (uint8Input)
+            out.pixels8.resize(size_t(n) * (3 * S * S + 1));
+        else
+            out.pixels.resize(size_t(n) * 3 * S * S);
         out.dense.resize(task == "classify" ? n : (task == "semantic" || task == "depth" ? n * S * S : 0),
                          task == "semantic" ? 255 : 0);
         if (task == "segment")
             out.owner.resize(size_t(n) * (S / 4) * (S / 4));
+        struct Plan {
+            std::array<Tile, 4> tiles;
+            int count = 1;
+            Tile mix;
+            bool hsv = false, stayBGR = false;
+            int hue = 0;
+            float saturation = 1, value = 1;
+        };
+        vector<Plan> plans(n);
         auto rand01 = [&]() { return std::generate_canonical<float, 24>(rng); };
+        bool multi = task == "detect" || task == "segment" || task == "pose" || task == "obb";
         for (int b = 0; b < n; b++) {
-            bool multi = task == "detect" || task == "segment" || task == "pose" || task == "obb";
-            cv::Mat im(S, S, CV_8UC3, cv::Scalar::all(114));
+            auto &p = plans[b];
             if (multi && aug && rand01() < mosaic) {
+                p.count = 4;
                 for (int z = 0; z < 4; z++)
-                    sample(list[z ? rng() % list.size() : pos + b], b, out, im, S / 2, (z % 2) * S / 2,
-                           z / 2 * S / 2, aug, rng);
+                    p.tiles[z] = planTile(list[z ? rng() % list.size() : pos + b], S / 2,
+                                          (z % 2) * S / 2, z / 2 * S / 2, aug, rng);
             } else
-                sample(list[pos + b], b, out, im, S, 0, 0, aug, rng);
-            if (multi && aug && rand01() < mixup) {
+                p.tiles[0] = planTile(list[pos + b], S, 0, 0, aug, rng);
+            if (multi && aug && rand01() < mixup)
+                p.mix = planTile(list[rng() % list.size()], S, 0, 0, aug, rng);
+            p.hsv = aug && (hsv_h || hsv_s || hsv_v);
+            if (p.hsv) {
+                p.hue = (rand01() * 2 - 1) * 180 * hsv_h;
+                p.saturation = 1 + (rand01() * 2 - 1) * hsv_s;
+                p.value = 1 + (rand01() * 2 - 1) * hsv_v;
+            }
+            p.stayBGR = aug && bgr > 0 && rand01() < bgr;
+        }
+
+        // Pixel and dense planes are disjoint. Variable-length GT and mask
+        // vectors are private until the ordered merge below.
+        bool parallel = loader && &list == &train && n > 1;
+        vector<Batch> parts(parallel ? n : 0, Batch{1, S});
+        auto prepare = [&](int b) {
+            auto &part = parallel ? parts[b] : out;
+            const auto &p = plans[b];
+            cv::Mat im(S, S, CV_8UC3, cv::Scalar::all(114));
+            for (int z = 0; z < p.count; ++z)
+                sample(p.tiles[z], b, part, out.dense, im);
+            if (p.mix.item) {
                 cv::Mat second(S, S, CV_8UC3, cv::Scalar::all(114));
-                sample(list[rng() % list.size()], b, out, second, S, 0, 0, aug, rng);
+                sample(p.mix, b, part, out.dense, second);
                 cv::addWeighted(im, .5, second, .5, 0, im);
             }
+            if (p.hsv) {
+                cv::cvtColor(im, im, cv::COLOR_BGR2HSV);
+                int h = p.hue;
+                float s = p.saturation, v = p.value;
+                if (hsvLut) {
+                    cv::Mat lut(1, 256, CV_8UC3);
+                    for (int i = 0; i < 256; ++i)
+                        lut.at<cv::Vec3b>(0, i) = cv::Vec3b((i + h + 180) % 180,
+                            cv::saturate_cast<unsigned char>(i * s), cv::saturate_cast<unsigned char>(i * v));
+                    cv::LUT(im, lut, im);
+                } else for (auto it = im.begin<cv::Vec3b>(); it != im.end<cv::Vec3b>(); it++) {
+                    auto &a = *it;
+                    a[0] = (a[0] + h + 180) % 180;
+                    a[1] = cv::saturate_cast<unsigned char>(a[1] * s);
+                    a[2] = cv::saturate_cast<unsigned char>(a[2] * v);
+                }
+                cv::cvtColor(im, im, cv::COLOR_HSV2BGR);
+            }
+            if (uint8Input) {
+                size_t size = size_t(S) * S * 3;
+                auto dst = (out.staging ? out.staging->host : out.pixels8.data()) + b * (size + 1);
+                std::copy_n(im.data, size, dst);
+                dst[size] = p.stayBGR;
+                return;
+            }
+            for (int i = 0; i < S * S; i++)
+                for (int j = 0; j < 3; j++)
+                    out.pixels[(b * 3 + j) * S * S + i] = im.data[i * 3 + (p.stayBGR ? j : 2 - j)] / 255.f;
+        };
+        if (parallel) {
+            loader->run(n, prepare);
+            size_t objects = 0, masks = 0;
+            for (const auto &part : parts) {
+                objects += part.gt.size();
+                masks += part.masks.size();
+            }
+            out.gt.reserve(objects);
+            out.masks.reserve(masks);
+        }
+        for (int b = 0; b < n; ++b) {
+            int first = int(out.gt.size());
+            if (parallel) {
+                const auto &part = parts[b];
+                out.gt.insert(out.gt.end(), part.gt.begin(), part.gt.end());
+                out.masks.insert(out.masks.end(), part.masks.begin(), part.masks.end());
+            } else
+                prepare(b);
             if (task == "segment") {
                 // Upstream overlap_mask=True default (cfg/default.yaml): a per-image index mask where the owner of a
                 // pixel is the smallest-area instance covering it (data/utils.py polygons2masks_overlap rasterizes
@@ -391,37 +570,18 @@ struct Dataset {
                 // image all compete, mirroring upstream where Format runs on the final merged instances.
                 int mh = (S / 4) * (S / 4), off = b * mh;
                 vector<pair<int, float>> order;
-                for (int k = 0; k < int(out.gt.size()); k++)
-                    if (out.gt[k].b == b) {
-                        float area = 0;
-                        for (int p = 0; p < mh; p++)
-                            area += out.masks[k * mh + p] > 0;
-                        order.push_back({k, area});
-                    }
+                for (int k = first; k < int(out.gt.size()); k++) {
+                    float area = 0;
+                    for (int p = 0; p < mh; p++)
+                        area += out.masks[k * mh + p] > 0;
+                    order.push_back({k, area});
+                }
                 std::stable_sort(order.begin(), order.end(), [](auto &u, auto &v) { return u.second > v.second; });
                 for (auto &e : order)
                     for (int p = 0; p < mh; p++)
                         if (out.masks[e.first * mh + p] > 0)
                             out.owner[off + p] = e.first + 1;
             }
-            if (aug && (hsv_h || hsv_s || hsv_v)) {
-                cv::cvtColor(im, im, cv::COLOR_BGR2HSV);
-                int h = (rand01() * 2 - 1) * 180 * hsv_h;
-                float s = 1 + (rand01() * 2 - 1) * hsv_s, v = 1 + (rand01() * 2 - 1) * hsv_v;
-                for (auto it = im.begin<cv::Vec3b>(); it != im.end<cv::Vec3b>(); it++) {
-                    auto &a = *it;
-                    a[0] = (a[0] + h + 180) % 180;
-                    a[1] = cv::saturate_cast<unsigned char>(a[1] * s);
-                    a[2] = cv::saturate_cast<unsigned char>(a[2] * v);
-                }
-                cv::cvtColor(im, im, cv::COLOR_HSV2BGR);
-            }
-            // Upstream Format._format_img (augment.py:2478): images load BGR and are reversed to RGB unless drawn
-            // with probability bgr (train-only: dataset.py bgr=hyp.bgr if augment else 0). Drawn only when bgr > 0.
-            bool stayBGR = aug && bgr > 0 && rand01() < bgr;
-            for (int i = 0; i < S * S; i++)
-                for (int j = 0; j < 3; j++)
-                    out.pixels[(b * 3 + j) * S * S + i] = im.data[i * 3 + (stayBGR ? j : 2 - j)] / 255.f;
         }
         return out;
     }

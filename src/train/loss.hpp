@@ -1,5 +1,6 @@
 #pragma once
 #include "geometry.hpp"
+#include "profile.hpp"
 #include "model/model.hpp"
 struct Report {
     float value = 0;
@@ -8,6 +9,7 @@ struct Report {
 struct Loss {
     Graph &g;
     Dataset &data;
+    bool parallelTal = false;
     float dlog = 1, dgrad = .5, dlam = 1;
     float angleGain = 1, rleGain = 1;
     float boxGain = 7.5f, clsGain = .5f, dflGain = 1.5f, poseGain = 12, kobj = 1, scale = 1, ratio = .8;
@@ -22,11 +24,12 @@ struct Loss {
     void semantic(T t, float *target, int S, float *loss, float factor, bool dice);
     void depthLoss(T x, float *labels, int S, float *loss);
     void branch(const vector<T> &xs, const Predictions &pred, const Batch &batch, Object *gt, float *masks,
-                float *owner, float *loss, bool one, float factor);
+                float *owner, float *loss, bool one, float factor, TrainProfile *profile);
     T flowLayer(T x, Str name, int out, int activation);
     void rle(Grid grid, Object *gt, float *match, float *ids, float *scores, int M, int K, int nk, int dim,
              float *loss, float factor);
-    Report compute(Predictions &p, const Batch &batch) {
+    Report compute(Predictions &p, const Batch &batch, TrainProfile *profile = nullptr) {
+        auto *timer = profile ? profile->begin(TrainProfile::LossTotal) : nullptr;
         float *loss = g.tmp.alloc(2, true), *labels = upload(batch.dense);
         int S = batch.S;
         if (data.task == "depth")
@@ -45,9 +48,9 @@ struct Loss {
                 gpu::uploadBytes(gt, batch.gt.data(), M * sizeof(Object));
             }
             float *masks = upload(batch.masks), *owner = upload(batch.owner);
-            branch(p.many, p, batch, gt, masks, owner, loss, false, p.one.empty() ? 1 : ratio);
+            branch(p.many, p, batch, gt, masks, owner, loss, false, p.one.empty() ? 1 : ratio, profile);
             if (!p.one.empty())
-                branch(p.one, p, batch, gt, masks, owner, loss, true, 1 - ratio);
+                branch(p.one, p, batch, gt, masks, owner, loss, true, 1 - ratio, profile);
             if (p.aux.x) {
                 T x = p.aux;
                 float gain = scale;
@@ -71,7 +74,11 @@ struct Loss {
                     });
             }
         }
+        if (timer)
+            timer->stop.record();
         auto v = readgpu(loss, 2);
+        if (profile)
+            profile->collect();
         // Upstream detects non-finite loss via _handle_nan_recovery (trainer.py:1144); signal it
         // recoverably instead of a hard error so the trainer can retry the epoch from last.ckpt.
         if (!std::isfinite(v[0]))

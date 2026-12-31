@@ -32,6 +32,14 @@
 
 namespace gpu {
 __device__ inline void addAtomic(float *ptr, float value) { atomicAdd(ptr, value); }
+// Nonnegative floats sort by bit pattern. On ties prefer the earliest index.
+using RankedIndex = unsigned long long;
+__device__ inline void rankAtomic(RankedIndex *dst, float score, unsigned index) {
+    atomicMax(dst, (RankedIndex(__float_as_uint(score)) << 32) | ~index);
+}
+__device__ inline int rankedIndex(RankedIndex key) {
+    return key ? int(~static_cast<unsigned>(key)) : -1;
+}
 __device__ inline int lane() { return threadIdx.x; }
 __device__ inline void barrier() { __syncthreads(); }
 __device__ inline float reciprocalSqrt(float value) { return rsqrtf(value); }
@@ -48,6 +56,20 @@ template <class F> void run(int n, F f) {
     }
 }
 inline void syncGPU() { GPU(hipDeviceSynchronize()); }
+
+struct Event {
+    hipEvent_t handle{};
+    Event() { GPU(hipEventCreate(&handle)); }
+    Event(const Event &) = delete;
+    Event &operator=(const Event &) = delete;
+    ~Event() { (void)hipEventDestroy(handle); }
+    void record() { GPU(hipEventRecord(handle, nullptr)); }
+    double elapsedMs(const Event &start) const {
+        float ms = 0;
+        GPU(hipEventElapsedTime(&ms, start.handle, handle));
+        return ms;
+    }
+};
 // Sum a channel or a scalar in registers and shared memory before updating
 // global memory. Each tile contributes only one atomic add.
 template <class F> __global__ void sumTiles(int width, int tiles, float *dst, F value) {
@@ -71,10 +93,42 @@ template <class F> void reduceRows(int rows, int width, float *dst, F value) {
     GPU(hipGetLastError());
 }
 
-template <class F> void runBlocks(int blocks, F f) {
-    kernel<<<blocks, 256>>>(blocks * 256, f);
+using Stream = hipStream_t;
+template <class F> void runBlocks(int blocks, F f, Stream stream = nullptr) {
+    kernel<<<blocks, 256, 0, stream>>>(blocks * 256, f);
     GPU(hipGetLastError());
 }
+
+// Capture only kernels whose pointers and arguments are stable across steps.
+// Launch on the training stream so no asynchronous work crosses the norm readback.
+class LaunchGraph {
+    Stream stream{};
+    hipGraphExec_t executable{};
+  public:
+    LaunchGraph() { GPU(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking)); }
+    LaunchGraph(const LaunchGraph &) = delete;
+    LaunchGraph &operator=(const LaunchGraph &) = delete;
+    ~LaunchGraph() {
+        if (executable) (void)hipGraphExecDestroy(executable);
+        (void)hipStreamDestroy(stream);
+    }
+    template<class F> void capture(F emit) {
+        hipGraph_t graph{};
+        GPU(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        try {
+            emit(stream);
+        } catch (...) {
+            (void)hipStreamEndCapture(stream, &graph);
+            if (graph) (void)hipGraphDestroy(graph);
+            throw;
+        }
+        GPU(hipStreamEndCapture(stream, &graph));
+        auto rc = hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0);
+        GPU(hipGraphDestroy(graph));
+        GPU(rc);
+    }
+    void launch() { GPU(hipGraphLaunch(executable, nullptr)); }
+};
 
 inline void zero(float *ptr, size_t count) {
     GPU(hipMemset(ptr, 0, count * sizeof(float)));
@@ -87,6 +141,45 @@ inline void zeroAsync(float *ptr, size_t count) {
 inline void uploadBytes(void *dst, const void *src, size_t bytes) {
     GPU(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice));
 }
+
+// Dedicated staging avoids racing the previous backward pass when its
+// temporary allocation pool is recycled by the next forward pass.
+class ImageStaging {
+    hipStream_t stream{};
+    hipEvent_t ready{};
+    uint8_t *device = nullptr;
+    void release() noexcept {
+        if (stream) (void)hipStreamSynchronize(stream);
+        if (device) (void)hipFree(device);
+        if (host) (void)hipHostFree(host);
+        if (ready) (void)hipEventDestroy(ready);
+        if (stream) (void)hipStreamDestroy(stream);
+    }
+  public:
+    uint8_t *host = nullptr;
+    const size_t capacity;
+    ImageStaging(const ImageStaging &) = delete;
+    ImageStaging &operator=(const ImageStaging &) = delete;
+    explicit ImageStaging(size_t bytes) : capacity(bytes) {
+        try {
+            GPU(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+            GPU(hipEventCreateWithFlags(&ready, hipEventDisableTiming));
+            GPU(hipHostMalloc(reinterpret_cast<void **>(&host), capacity, hipHostMallocDefault));
+            GPU(hipMalloc(reinterpret_cast<void **>(&device), capacity));
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+    ~ImageStaging() { release(); }
+    const uint8_t *upload(size_t bytes) {
+        require(bytes <= capacity, "image upload exceeds staging capacity");
+        GPU(hipMemcpyAsync(device, host, bytes, hipMemcpyHostToDevice, stream));
+        GPU(hipEventRecord(ready, stream));
+        GPU(hipStreamWaitEvent(nullptr, ready, 0));
+        return device;
+    }
+};
 
 inline size_t usedMiB() {
     size_t available, total;
@@ -234,25 +327,117 @@ inline void gemm(Device &dev, float *a, float *b, float *c, int m, int n, int k,
                        tb ? k : n, a, ta ? m : k, &beta, c, n));
 }
 
+// Row-major batches. A zero input stride broadcasts a shared weight matrix.
+// Each output matrix is independent, including the partial weight gradients.
+inline void batchedGemm(Device &dev, const float *a, const float *b, float *c, int m, int n, int k,
+                        int batches, bool sharedA, bool ta = false, bool tb = false, float beta = 0) {
+    float alpha = 1;
+    BLAS(rocblas_sgemm_strided_batched(
+        dev.blas, tb ? rocblas_operation_transpose : rocblas_operation_none,
+        ta ? rocblas_operation_transpose : rocblas_operation_none, n, m, k, &alpha,
+        b, tb ? k : n, rocblas_stride(k) * n, a, ta ? m : k, sharedA ? 0 : rocblas_stride(m) * k,
+        &beta, c, n, rocblas_stride(m) * n, batches));
+}
+
+__device__ inline uint16_t packValue(float f, int mode) {
+    return mode == 16 ? __half_as_ushort(__float2half(f))
+                      : uint16_t((__float_as_uint(f) + 0x7fff + ((__float_as_uint(f) >> 16) & 1)) >> 16);
+}
+inline void packInto(uint16_t *q, const float *p, int z, int mode) {
+    run(z, GPU_LAMBDA(int i) { q[i] = packValue(p[i], mode); });
+}
 inline uint16_t *pack(Pool &tmp, const float *p, int z, int mode) {
-    auto q = reinterpret_cast<uint16_t *>(tmp.alloc((z + 1) / 2));
-    run(z, GPU_LAMBDA(int i) {
-        float f = p[i];
-        q[i] = mode == 16 ? __half_as_ushort(__float2half(f))
-                          : uint16_t((__float_as_uint(f) + 0x7fff + ((__float_as_uint(f) >> 16) & 1)) >> 16);
-    });
+    auto q = reinterpret_cast<uint16_t *>(tmp.alloc((size_t(z) + 1) / 2));
+    packInto(q, p, z, mode);
     return q;
 }
 
 inline void mixedGemm(Device &dev, int mode, const uint16_t *a, const uint16_t *b, float *out,
-                      int rows, int cols, int inner) {
+                      int rows, int cols, int inner, int batches = 1, bool sharedA = true,
+                      bool ta = false, bool tb = false, float beta = 0) {
     auto type = mode == 16 ? rocblas_datatype_f16_r : rocblas_datatype_bf16_r;
-    float alpha = 1, beta = 0;
-    BLAS(rocblas_gemm_ex(dev.blas, rocblas_operation_none, rocblas_operation_none, cols, rows, inner,
-                         &alpha, b, type, cols, a, type, inner, &beta, out, rocblas_datatype_f32_r, cols,
+    float alpha = 1;
+    auto opA = ta ? rocblas_operation_transpose : rocblas_operation_none;
+    auto opB = tb ? rocblas_operation_transpose : rocblas_operation_none;
+    int lda = ta ? rows : inner, ldb = tb ? inner : cols;
+    if (batches > 1) {
+        auto stride = rocblas_stride(rows) * cols;
+        BLAS(rocblas_gemm_strided_batched_ex(
+            dev.blas, opB, opA, cols, rows, inner,
+            &alpha, b, type, ldb, rocblas_stride(inner) * cols, a, type, lda,
+            sharedA ? 0 : rocblas_stride(rows) * inner,
+            &beta, out, rocblas_datatype_f32_r, cols, stride, out, rocblas_datatype_f32_r, cols, stride,
+            batches, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+        return;
+    }
+    BLAS(rocblas_gemm_ex(dev.blas, opB, opA, cols, rows, inner,
+                         &alpha, b, type, ldb, a, type, lda, &beta, out, rocblas_datatype_f32_r, cols,
                          out, rocblas_datatype_f32_r, cols, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
 }
+// Each image starts at a different row stride from its spatial slices.
+// Use device pointer arrays to batch both dimensions in one rocBLAS call.
+struct SplitWeightBatch {
+    const void **inputs = nullptr, **grads = nullptr;
+    float **outputs = nullptr;
+
+    SplitWeightBatch(Pool &tmp, int capacity) {
+        if (!capacity) return;
+        size_t bytes = size_t(capacity) * (2 * sizeof(const void *) + sizeof(float *));
+        auto storage = tmp.alloc((bytes + sizeof(float) - 1) / sizeof(float));
+        inputs = reinterpret_cast<const void **>(storage);
+        grads = inputs + capacity;
+        outputs = reinterpret_cast<float **>(storage + 2 * size_t(capacity) * sizeof(void *) / sizeof(float));
+    }
+
+    template <class T>
+    bool launch(Device &dev, int mode, const T *dy, const T *col, float *out,
+                int rows, int cols, int spatial, int parts, int count) const {
+        const int width = spatial / parts;
+        const int batches = count * parts;
+        auto a = inputs;
+        auto b = grads;
+        auto c = outputs;
+        run(batches, GPU_LAMBDA(int p) {
+            int image = p / parts, offset = (p % parts) * width;
+            a[p] = col + (image * cols) * spatial + offset;
+            b[p] = dy + (image * rows) * spatial + offset;
+            // Match the existing image-major reduction order, including tail tiles.
+            c[p] = out + p * rows * cols;
+        });
+        auto type = mode == 16 ? rocblas_datatype_f16_r :
+                    mode == 17 ? rocblas_datatype_bf16_r : rocblas_datatype_f32_r;
+        float alpha = 1, beta = 0;
+        auto status = rocblas_gemm_batched_ex(
+            dev.blas, rocblas_operation_transpose, rocblas_operation_none, cols, rows, width,
+            &alpha, a, type, spatial, b, type, spatial,
+            &beta, c, rocblas_datatype_f32_r, cols, c, rocblas_datatype_f32_r, cols,
+            batches, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+        if (status == rocblas_status_not_implemented || status == rocblas_status_arch_mismatch)
+            return false;
+        if (status != rocblas_status_success)
+            throw runtime_error("rocblas_gemm_batched_ex (split weight gradient) rocBLAS " + to_string(status));
+        return true;
+    }
+};
+
+// dW = dY * col^T. Split the spatial reduction, keeping the full row pitch
+// and advancing each operand by one spatial slice for every partial result.
+inline void splitWeightGrad(Device &dev, int mode, const void *dy, const void *col, float *out,
+                            int rows, int cols, int spatial, int parts) {
+    auto type = mode == 16 ? rocblas_datatype_f16_r :
+                mode == 17 ? rocblas_datatype_bf16_r : rocblas_datatype_f32_r;
+    int width = spatial / parts;
+    auto stride = rocblas_stride(rows) * cols;
+    float alpha = 1, beta = 0;
+    BLAS(rocblas_gemm_strided_batched_ex(
+        dev.blas, rocblas_operation_transpose, rocblas_operation_none, cols, rows, width,
+        &alpha, col, type, spatial, width, dy, type, spatial, width,
+        &beta, out, rocblas_datatype_f32_r, cols, stride, out, rocblas_datatype_f32_r, cols, stride,
+        parts, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+}
 } // namespace gpu
+
+#include "conv.hpp"
 
 #undef GPU
 #undef MI

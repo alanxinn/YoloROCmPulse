@@ -1,5 +1,67 @@
 #pragma once
 #include "core/graph.hpp"
+
+// Keep one scale throughout an accumulation window. Packed convolution dY
+// has to fit in FP16 before the optimizer can unscale the FP32 gradients.
+struct LossScaler {
+    static constexpr int growthInterval = 2000;
+    float limit, value;
+    int finiteSteps = 0;
+
+    LossScaler(int precision, bool mixedBackward, const Str &task) {
+        limit = precision == 16 ? 65536.f : 1.f;
+        if (precision == 16 && mixedBackward && (task == "detect" || task == "segment"))
+            limit = 16384.f;
+        value = precision == 16 && mixedBackward && task == "pose" ? 8192.f : limit;
+    }
+    void restore(float saved, int growth) {
+        require(std::isfinite(saved) && saved >= 1 && growth >= 0 && growth < growthInterval,
+                "invalid AMP scaler state");
+        value = min(saved, limit);
+        finiteSteps = value < limit ? growth : 0;
+    }
+    void backoff() {
+        if (value <= 1) throw NonfiniteLoss("nonfinite gradients at minimum loss scale");
+        value = max(1.f, value / 2);
+        finiteSteps = 0;
+    }
+    void success() {
+        if (value < limit && ++finiteSteps == growthInterval) {
+            value = min(limit, value * 2);
+            finiteSteps = 0;
+        }
+    }
+};
+
+// Slot zero is the optimizer's norm. The remaining pairs hold each microbatch's
+// loss and positive count in submission order, including a short last batch.
+struct StepReports {
+    static constexpr int limit = 64;
+    float *device;
+    double &loss;
+    int &positives;
+    int count = 0, images[limit]{};
+
+    float *append(int n) {
+        if (!device) return nullptr;
+        require(count < limit, "loss report queue full");
+        if (!count) gpu::zeroAsync(device + 1, 2 * limit);
+        int slot = count++;
+        images[slot] = n;
+        return device + 1 + 2 * slot;
+    }
+    float collect() {
+        auto values = readgpu(device, 1 + 2 * count);
+        for (int i = 0; i < count; ++i) {
+            float value = values[1 + 2 * i];
+            if (!std::isfinite(value)) throw NonfiniteLoss("loss is not finite");
+            loss += value * images[i];
+            positives += int(values[2 + 2 * i]);
+        }
+        count = 0;
+        return values[0];
+    }
+};
 struct Optimizer {
     Graph &g;
     Str kind;
@@ -54,14 +116,19 @@ struct Optimizer {
                 gpu::runBlocks(groups, reduce, stream);
             }
     }
-    float step(int accum) {
+    float step(int accum, StepReports *reports = nullptr) {
         float inv = 1 / (scale * accum);
-        float *stats;
+        // A captured graph must keep the same output address across steps.
+        if (reports) require(reports->device != nullptr, "missing loss report buffer");
+        if (reports && normOutput != reports->device) {
+            normGraph.reset();
+            normOutput = reports->device;
+        }
+        if (graphNorm && !normOutput)
+            normOutput = g.persistent.alloc(1);
+        float *stats = (graphNorm || reports) ? normOutput : g.tmp.alloc(1);
+        gpu::zeroAsync(stats, 1);
         if (graphNorm) {
-            if (!normOutput)
-                normOutput = g.persistent.alloc(1);
-            stats = normOutput;
-            gpu::zeroAsync(stats, 1);
             // Parameter gradients and the freeze set are fixed after optimizer
             // construction. Loss scaling and warmup can change the multiplier.
             if (!normGraph || capturedInv != inv) {
@@ -71,10 +138,10 @@ struct Optimizer {
             }
             normGraph->launch();
         } else {
-            stats = g.tmp.alloc(1, true);
             emitNorm(stats, inv, nullptr);
         }
-        float norm = sqrtf(readgpu(stats, 1)[0]);
+        // Validate every loss before the first weight, EMA or step mutation.
+        float norm = sqrtf(reports ? reports->collect() : readgpu(stats, 1)[0]);
         if (!std::isfinite(norm)) {
             if (scale <= 1)
                 throw NonfiniteLoss("nonfinite gradients"); // trainer retries the epoch from last.ckpt

@@ -5,10 +5,10 @@
 #include <string_view>
 
 // Reuse event pairs on the default stream. Collect only after the existing
-// synchronous loss readback or epoch fence, never insert a per-stage fence.
+// loss/norm readback or epoch fence, never insert a per-stage fence.
 struct TrainProfile {
     using Clock = std::chrono::steady_clock;
-    enum Stage { Upload, Forward, LossTotal, Tal, Backward, OptimizerEMA, Count };
+    enum Stage { Upload, Forward, LossTotal, Tal, Backward, OptimizerEMA, MaskRank, MaskLoss, RLE, Count };
     struct Span {
         gpu::Event start, stop;
         Stage stage;
@@ -16,6 +16,7 @@ struct TrainProfile {
     vector<unique_ptr<Span>> spans;
     size_t pending = 0;
     double ms[Count]{};
+    LoaderStats loader;
     double prepare = 0, wait = 0, validation = 0, checkpoint = 0;
     static double since(Clock::time_point start) {
         return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -28,12 +29,15 @@ struct TrainProfile {
         s->start.record();
         return s;
     }
-    void collect() {
-        for (size_t i = 0; i < pending; ++i) {
+    void collect(bool keepLast = false) {
+        if (!pending) return;
+        size_t completed = pending - size_t(keepLast);
+        for (size_t i = 0; i < completed; ++i) {
             auto &s = *spans[i];
             ms[s.stage] += s.stop.elapsedMs(s.start);
         }
-        pending = 0;
+        if (keepLast) swap(spans[0], spans[completed]);
+        pending = size_t(keepLast);
     }
     static void writeLayers(std::ofstream &out, const Graph &g, int epoch, int batch) {
         // A single fence per sampled batch, never a fence between layers.
@@ -42,8 +46,9 @@ struct TrainProfile {
             auto &t = *g.timings[i];
             out << epoch << ',' << batch << ',' << t.name << ',' << t.kind << ',' << t.n
                 << ',' << t.channels << ',' << t.h << ',' << t.w << ',' << t.out << ',' << t.kernel
-                << ',' << t.stride << ',' << t.end.elapsedMs(t.start) << ',' << t.gradEnd.elapsedMs(t.gradStart)
-                << '\n';
+                << ',' << t.stride << ',' << t.end.elapsedMs(t.start) << ',' << t.gradEnd.elapsedMs(t.gradStart) << ',' << t.path
+                << ',' << t.weightBatches << ',' << t.waveWeights << ',' << t.inputBatches
+                << ',' << t.waveInputs << ',' << t.columnBytes << ',' << t.scratchBytes << '\n';
         }
         require(out.good(), "cannot write layers.csv");
     }
@@ -52,7 +57,8 @@ struct TrainProfile {
             << ',' << prepare << ',' << wait;
         for (double t : ms)
             out << ',' << t;
-        out << ',' << validation << ',' << checkpoint << endl;
+        out << ',' << validation << ',' << checkpoint << ',' << loader.decode << ',' << loader.transforms << ','
+            << loader.tiles << ',' << loader.hits << endl;
         require(out.good(), "cannot write profile.csv");
     }
 };

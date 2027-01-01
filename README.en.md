@@ -20,21 +20,23 @@ Training prefetches one batch on the CPU while the GPU processes the current bat
 
 ### Training throughput
 
-Training enables `prefetch`, `cache_labels`, `hsv_lut`, `uint8_input`, `async_upload`, `batched_gemm`, `parallel_tal`, `parallel_bn`, `split_k`, `grouped_split_k`, `cache_weights`, `direct_grad`, `conv3x3`, `spatial3x3` and `reuse_workspace` by default. `amp_backward`, `hip_graph`, `miopen_conv` and diagnostics are off. `split_k_budget` defaults to 0. Disabling byte input also disables asynchronous uploads. Disabling `conv3x3` disables `spatial3x3`. CLI and `cfg` overrides are reflected in `args.yaml` or `resume.yaml`. Standalone validation keeps its existing defaults.
+Training enables `prefetch`, `cache_labels`, `hsv_lut`, `uint8_input`, `async_upload`, `batched_gemm`, `parallel_tal`, `parallel_bn`, `split_k`, `grouped_split_k`, `cache_weights`, `direct_grad`, `conv3x3`, `spatial3x3` and `reuse_workspace` by default. `hip_graph`, `miopen_conv` and diagnostics are off. Mixed backward and the Split-K budget depend on the training configuration below. Disabling byte input also disables asynchronous uploads. Disabling `conv3x3` disables `spatial3x3`. CLI and `cfg` overrides are reflected in `args.yaml` or `resume.yaml`. Standalone validation keeps its existing defaults.
 
 `loader_workers=8` creates a persistent pool to read, decode and augment images within a training batch. Set it to 0 to disable the pool. The pool is capped by the batch size and training set size. `workers` defaults to 8 for OpenCV. The training batch size still defaults to 16. Augmentation parameters are drawn in sample order and annotations are merged in that order.
 
 `cache_labels=True` caches parsed training annotations in memory for detection, instance segmentation, pose and oriented boxes. Missing files are cached as empty annotations. Restart training after editing label files.
 
+Parallel TAL covers detection, instance segmentation, pose and oriented boxes. YOLO26 segmentation reranks 21 or 30 candidates using mask IoU. Pose retains its keypoint scoring and scale gates. Set `parallel_tal=False` to compare against serial matching.
+
 Use `tools/train-speed.ps1 -Compare pipeline -Images 128 -Batch 4 -LoaderWorkers 4 -Repeat 2` to benchmark prefetch and batched GEMM, then add parallel loading, label caching and parallel TAL in turn. Use `-CheckData` to compare augmented inputs or `-ProfileStages` to inspect stage times in separate diagnostic runs.
 
-For large feature maps, `parallel_bn=True` distributes training BatchNorm reductions across blocks and `split_k=True` partitions the spatial reduction for convolution weight gradients. With FP16 or BF16, `amp_backward=True` reuses packed inputs and weights for backward GEMMs with FP32 accumulation. This can save memory but may reduce throughput. Parallel BatchNorm and Split-K are enabled by default. Mixed backward is off.
+For large feature maps, `parallel_bn=True` distributes training BatchNorm reductions across blocks and `split_k=True` partitions the spatial reduction for convolution weight gradients. With FP16 or BF16, `amp_backward=True` reuses packed inputs and weights for backward GEMMs with FP32 accumulation. This can save memory but may reduce throughput. Parallel BatchNorm and Split-K are enabled by default. Mixed backward defaults to off outside the tuned configuration.
 
 Use `tools/train-speed.ps1 -Compare split -Images 128 -Batch 4 -Repeat 2` to add the three options in sequence to the fully enabled data pipeline. `-Compare gpu` tests parallel BatchNorm and mixed backward separately and together. Compare optimizer steps, overflows and loss alongside throughput.
 
 ### Larger COCO benchmarks
 
-Use `tools/train-speed.ps1 -Compare tune -Images 5000 -Epochs 1 -SkipEpochs 0 -LoaderWorkers 8` to sweep batch sizes, then compare loader counts at the fastest size. The script checks for missing or duplicate images. See `tuning.csv` for raw results and `ranking.csv` for median throughput without AMP overflows. Batch size affects optimizer step counts and normalization statistics.
+Use `tools/train-speed.ps1 -Compare tune -Images 5000 -Epochs 1 -SkipEpochs 0 -LoaderWorkers 8` to sweep batch sizes, then compare loader counts at the fastest size. The script checks for missing or duplicate images. See `tuning.csv` for raw results. The script ranks settings by median throughput in `ranking.csv`, excluding settings with skipped updates, kernel fallbacks or inconsistent step counts across repeats. AMP retries count toward elapsed time and appear in `Retries`. Only skipped updates count toward `Overflows`. Batch size affects optimizer step counts and normalization statistics.
 
 At a fixed batch size, `-Compare stages` starts with the parallel BN and split-K configuration. The next group enables HSV lookup tables (`hsv_lut`), byte images with GPU normalization (`uint8_input`), and reuse of packed weights during gradient accumulation (`cache_weights`). The third group adds double-buffered pinned uploads (`async_upload`), direct writes to private Conv–BN intermediate gradients (`direct_grad`), and specialized 3×3 expansion and gradient kernels (`conv3x3`). The last group adds HIP graph replay for gradient norm reductions (`hip_graph`).
 
@@ -43,6 +45,63 @@ Use `-Compare native` to test MIOpen 3×3 convolution plans at the third group's
 Use `-Compare hotspots` to start from the third group, enable `reuse_workspace`, then add `spatial3x3`. The first option increases convolution scratch space from 64 to 144 MiB and reuses it for packed forward inputs during FP32 backward training. Inputs needed for mixed backward or exceeding the workspace capacity keep private storage. The second option converts each source pixel once for stride-one 3×3 convolutions and unrolls the matching gradient gather.
 
 Use `-Compare weightgrad -SplitKBudget 64` to compare the spatial configuration with grouped weight gradients, then add a limit on partial matrices. Turning off either `split_k` or `batched_gemm` disables `grouped_split_k`. Grouping batches images and spatial slices in one rocBLAS call per tile when supported. Check `GroupedFallbacks` for unsupported calls. When Split-K is enabled, a positive `split_k_budget` caps the number of partial matrices across a tile, retaining at least one per image. Zero leaves the original slicing unchanged. Changing the slice count can affect floating-point rounding.
+
+Use `-Compare features -Repeat 2` to compare grouped Split-K against three opt-in changes and their combination, reversing the order on the second pass. `gather_upsample` sums the four gradients for each 2× nearest-neighbor input without atomics. `compact_c2f` sends the intact projection to concatenation and only slices the bottleneck input. `share_head_cols` shares the first convolution's expanded and packed inputs across the two YOLOv8 detection branches during training. Native MIOpen convolutions keep independent inputs.
+
+Use `-Compare phase2 -Repeat 2` for grouped Split-K, each of the four changes below, the two transfer options together, and all four together. Compare end-to-end throughput and check the validation results separately. The reduction order can change floating-point rounding.
+
+- `async_gt=True` stages object annotations in two pinned buffers before the forward pass. The loss waits for the upload. Empty object lists, dense targets and mask uploads retain their existing behavior.
+- `defer_loss=True` reads batch losses and positive counts with the optimizer norm, checking each loss before updating weights. Progress logging and the 64-batch queue limit also flush pending results. Validation remains synchronous.
+- `wave_bn=True` reduces BatchNorm statistics and gradients in groups of 32 lanes during training.
+- `direct_dx3x3=True` computes FP32 input gradients directly for dense 3×3 stride-one convolutions with at least 4096 spatial positions. Both channel counts must be at most 80, with input channels divisible by 16 and output channels by 8. Weight gradients are unchanged.
+
+### gfx1100 FP16 training
+
+With batched GEMM and batch size above one, gfx1100 builds use `wave_forward` by default. At 640 with MIOpen convolutions disabled, all 12 Nano models in the YOLOv8, YOLO11 and YOLO26 detection, instance segmentation, pose and oriented box families also enable `amp_backward`, `wave_dw`, `wave_dx`, the four changes above, `fused_bn`, `padded3x3`, `wave_stride2`, `small_dx` and `transpose_dx`. The common Split-K budget is 64 in this configuration and 0 otherwise. Explicit CLI and saved configuration settings take precedence. Set `amp_backward=False` to keep FP32 backward or `wave_forward=False` to disable automatic selection of the tuned configuration.
+
+On the AMD Radeon PRO W7900D (`gfx1100`), training at `batch=8` with the above FP16, 640 and WMMA forward and backward settings also applies the following defaults. No tuning cache is required. For example, run `yolo train model=yolo11n.pt data=coco.yaml batch=8 imgsz=640 amp=fp16`. YOLOv8n detection, segmentation and pose keep the common settings.
+
+| Model | Additional defaults |
+|---|---|
+| YOLO11n, YOLO11n-seg | `batch_attention=True compact_c3k2=True` |
+| YOLO26n | `batch_attention=True loader_workers=4` |
+| YOLO26n-seg | `batch_attention=True` |
+| YOLO11n-pose | `batch_attention=True split_k_budget=128` |
+| YOLO26n-pose | `batch_attention=True packed_rle=True` |
+| YOLOv8n-obb, YOLO11n-obb | `obb_tiles_mib=1024` |
+| YOLO26n-obb | `obb_tiles_mib=1024 batch_attention=True` |
+
+Use `nano_defaults=False` to skip this table while keeping common optimizations and explicit options. The OBB tile cache uses up to 1 GiB of host RAM on demand. Set `obb_tiles_mib=0` to disable it.
+
+The [12-model W7900D benchmark](reports/nano-speed-w7900d.md) tested these settings explicitly. Compared with the common optimizations, throughput improved by 3.65%–12.36% for six detection, segmentation and pose models and by 71.67%–72.71% for all three OBB models. The other three models ran only the common configuration. Each run used 5,000 images for detection, segmentation and pose, or 1,411 images for OBB.
+
+With FP16 backward, detection and instance segmentation start at a loss scale of 16384 and cap it there. Pose starts at 8192. On FP16 gradient overflow, the trainer halves the scale and retries the whole accumulation window with the same augmentations. BatchNorm running statistics update once. Nonfinite gradients at scale 1 trigger the existing recovery procedure. The scale can double up to its limit after 2000 consecutive successful updates. Resume restores the scale up to the current limit and the growth counter, which defaults to zero for older checkpoints.
+
+WMMA uses FP16 operands with FP32 accumulation for forward and both gradients. Unsupported shapes keep the original GEMM path. The padded input replaces nine shifted activation planes for eligible 3x3 convolutions. Direct input gradients support stride one and even-sized stride two inputs, subject to alignment and `dx_max_channels` (default 80). The `small_dx` option extends direct stride-one input gradients to 40x40 maps. Other small maps can transpose weights before multiplying. Fused BN combines partial reduction and normalization. Floating-point results can change.
+
+`cache_images_mib` bounds the RAM used for decoded training images and defaults to 0. Training validation prefetch follows `prefetch`. For standalone validation, pass `val_prefetch=True loader_workers=8` to overlap loading and inference.
+
+Run `.\tools\train-speed.ps1 -Compare optimized -Images 5000 -Batch 8 -Epochs 1 -SkipEpochs 0 -Repeat 2` to compare grouped Split-K and current defaults in both orders. Use `-Compare wmma` for individual stages and `-CheckData` separately to compare input fingerprints.
+
+### Profiling and tuning the 12 Nano models
+
+Load the selected build's ROCm environment. The script expects local weights, COCO, COCO Keypoints and DOTA v1. Restrict runs with `--models yolo26n-pose yolo11n-obb` or omit the list to run all 12 models.
+
+```powershell
+. .\build-windows-rocm-10.2.0\WindowsEnvironment.ps1
+py tools/nano-speed.py profile --images 512
+py tools/nano-speed.py tune --images 512 --repeat 2
+py tools/nano-speed.py profile --images 512 --cached
+py tools/nano-speed.py compare --images 512 --repeat 3
+```
+
+`profiles.csv` summarizes loader work, GPU stages and hot layers. Worker times overlap. Mask ranking is included in TAL. Mask loss and RLE forward are included in total loss. Sampled `layers.csv` reports convolution dispatch, WMMA coverage and logical buffer sizes. Shared buffers may appear more than once.
+
+Plain `profile` follows training defaults. The `tune`, `compare` and `profile --cached` modes and accepted configuration files set `nano_defaults=False` to isolate the common baseline and reproduce each candidate without extra automatic settings.
+
+Tuning warms the file cache with a baseline run before testing the OBB tile cache and reverse gradient, packed pose RLE, asynchronous mask uploads, batched or tiled attention, compact C3k2, loader and kernel options. The script checks input fingerprints, completed updates and training statistics, then alternates baseline and candidate runs without profiling. Skipped updates, kernel fallbacks and statistic mismatches are excluded. Recovered overflow retries remain in elapsed training time and are recorded separately. It saves a candidate only if every pair improves and the median throughput gain reaches 2%. Otherwise it saves an empty mapping.
+
+Both `tune` and `compare` report median throughput for each configuration in `summary.csv`. With no candidate they still time the baseline and report `baseline_only` with a blank gain. Failed runs include a reason. Only accepted rows provide a `cfg` path for use as `cfg=<path>` in training. Cache identity includes GPU, executable, model, training options and sample manifest. Re-tune after changing these. Validate accuracy separately.
 
 ## Full dataset validation
 

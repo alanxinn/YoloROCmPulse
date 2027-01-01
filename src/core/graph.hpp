@@ -8,6 +8,7 @@ struct Graph {
     int scratchCapacity = 0;
     bool reuseWorkspace = false, spatial3x3 = false;
     bool groupedSplitK = false;
+    bool gatherUpsample = false, compactC2f = false, shareHeadCols = false;
     int splitKBudget = 0;
     float *convWorkspace(int capacity) {
         if (capacity > scratchCapacity) {
@@ -16,8 +17,14 @@ struct Graph {
         }
         return convScratch;
     }
-    bool batchedGemm = false;
+    bool batchedGemm = false, batchAttention = false, compactC3k2 = false;
+    int attentionTile = 0, waveTile = 0;
     bool parallelBN = false, ampBackward = false, splitK = false;
+    bool waveBN = false, fusedBN = false, directDx3x3 = false;
+    int dxMaxChannels = 80;
+    bool smallDx = false;
+    bool waveStride2 = false, transposeDx = false;
+    bool waveForward = false, waveDw = false, waveDx = false, padded3x3 = false;
     bool cacheWeights = false, directGrad = false, conv3x3 = false;
     bool miopenConv = false;
     Pool nativeScratch;
@@ -25,7 +32,9 @@ struct Graph {
     float *pixelLut = nullptr;
     struct LayerTiming {
         gpu::Event start, end, gradStart, gradEnd;
-        Str name, kind;
+        Str name, kind, path;
+        int weightBatches, waveWeights, inputBatches, waveInputs;
+        size_t columnBytes, scratchBytes;
         int n, channels, h, w, out, kernel, stride;
     };
     vector<unique_ptr<LayerTiming>> timings;
@@ -34,7 +43,7 @@ struct Graph {
     map<Str, Param> params;
     vector<function<void()>> tape;
     mt19937 rng;
-    bool train = true;
+    bool train = true, replay = false;
     int precision = 0;
     Graph(Device &d, int seed) : dev(d), rng(seed) {}
     void invalidateWeights() {
@@ -51,10 +60,11 @@ struct Graph {
         }
         return pixelLut;
     }
-    void begin(bool training, bool trace = false) {
+    void begin(bool training, bool trace = false, bool retry = false) {
         tape.clear();
         tmp.reset();
         train = training;
+        replay = retry;
         traceLayers = training && trace;
         measured = 0;
     }
@@ -76,6 +86,9 @@ struct Graph {
         auto t = timings[measured++].get();
         t->name = name;
         t->kind = kind;
+        t->path = kind;
+        t->weightBatches = t->waveWeights = t->inputBatches = t->waveInputs = 0;
+        t->columnBytes = t->scratchBytes = 0;
         t->n = x.n;
         t->channels = x.c;
         t->h = x.h;
@@ -207,7 +220,19 @@ struct Graph {
                 y.x[i] = v;
         };
         run(y.size(), GPU_LAMBDA(int i) { op(i, false); });
-        record([=] { run(y.size(), GPU_LAMBDA(int i) { op(i, true); }); });
+        if (gatherUpsample && !linear && s == 2) {
+            // Each 2x2 output patch has one owner. Preserve gradients already
+            // contributed by other branches, without four contending atomics.
+            record([=] {
+                if (!x.g) return;
+                run(x.size(), GPU_LAMBDA(int i) {
+                    int j = 2 * (i / x.w) * y.w + 2 * (i % x.w);
+                    const float *p = y.g + j;
+                    x.g[i] += (p[0] + p[1]) + (p[y.w] + p[y.w + 1]);
+                });
+            });
+        } else if (x.g)
+            record([=] { run(y.size(), GPU_LAMBDA(int i) { op(i, true); }); });
         return y;
     }
 
@@ -228,8 +253,14 @@ struct Graph {
               float beta = 0, float alpha = 1) {
         gpu::gemm(dev, a, b, c, m, n, k, ta, tb, beta, alpha);
     }
+    // Local to a consecutive pair of 3x3 stride-one head convolutions. The
+    // packed view can alias convScratch, so no intervening convolution is safe.
+    struct HeadColumns {
+        float *fp32 = nullptr;
+        uint16_t *packed = nullptr;
+    };
     T raw(T x, Str name, int co, int k = 1, int s = 1, bool dw = false, bool bias = true, float bi = 0,
-          bool linear = false, bool exclusiveBN = false) {
+          bool linear = false, bool exclusiveBN = false, HeadColumns *shared = nullptr) {
         auto timer = startLayer(name, dw ? "depthwise" : "conv", x, co, k, s);
         int ci = x.c, K = (dw ? 1 : ci) * k * k;
         T y = tensor(x.n, co, (x.h + s - 1) / s, (x.w + s - 1) / s, true, !exclusiveBN);
@@ -252,6 +283,7 @@ struct Graph {
             int r = (j / y.w) * s + l / k - k / 2, c = (j % y.w) * s + l % k - k / 2;
             return r < 0 || c < 0 || r >= x.h || c >= x.w ? -1 : r * x.w + c;
         };
+        if (timer && !dw) timer->path = native && !precision ? "miopen" : "blas";
         if (native && !precision) {
             native->forward(dev, nativeScratch, x, w, y);
             record([=, this] { native->backward(dev, nativeScratch, x, w, y); });
@@ -301,7 +333,24 @@ struct Graph {
             };
             bool spatialKernel = spatial3x3 && k == 3 && s == 1;
             bool specialized = spatialKernel || (conv3x3 && k == 3 && (s == 1 || s == 2));
-            if (specialized) {
+            // Keep only a 1-pixel halo instead of nine shifted FP16 planes.
+            // The same buffer feeds forward and the split weight gradient.
+            bool padded = padded3x3 && mixed && mode == 16 && spatialKernel && !shared &&
+                          waveForward && waveDw && ci <= 80 && co <= 80 && N >= 4096 &&
+                          gpu::supportsWaveInput3x3(ci, co, x.w, B) && B <= 1023;
+            int paddedLen = (x.h + 2) * (x.w + 2) * ci;
+            if (padded) {
+                packedCol = reinterpret_cast<uint16_t *>(tmp.alloc(size_t(B) * paddedLen / 2));
+                run(B * paddedLen, GPU_LAMBDA(int i) {
+                    int row = i / (x.w + 2), c = i % (x.w + 2) - 1;
+                    int plane = row / (x.h + 2), r = row % (x.h + 2) - 1;
+                    packedCol[i] = unsigned(r) < unsigned(x.h) && unsigned(c) < unsigned(x.w)
+                                   ? gpu::packValue(x.x[(plane * x.h + r) * x.w + c], 16) : 0;
+                });
+            } else if (shared && (shared->fp32 || shared->packed)) {
+                col = shared->fp32;
+                packedCol = shared->packed;
+            } else if (specialized) {
                 if (!mixed && !native)
                     col = tmp.alloc(size_t(B) * len);
                 if (mode)
@@ -370,14 +419,33 @@ struct Graph {
                     packedCol = packedInput();
                     gpu::packInto(packedCol, col, B * len, mode);
                 }
-                int step = batched ? B : 1;
-                for (int i = 0; i < B; i += step)
-                    gpu::mixedGemm(dev, mode, packedW, packedCol + i * len, y.x + i * co * N, co, N, K, step);
+                if (padded) {
+                    auto wt = reinterpret_cast<uint16_t *>(tmp.alloc(w.size() / 2));
+                    run(w.size(), GPU_LAMBDA(int j) {
+                        wt[(j / K * 9 + j % 9) * ci + j % K / 9] = packedW[j];
+                    });
+                    if (timer) timer->path = "wmma_padded";
+                    gpu::spatialWave3x3<true>(wt, packedCol, y.x, B, co, ci, x.h, x.w);
+                } else if (waveForward && train && batched && mode == 16 &&
+                           gpu::tryWaveProduct(packedW, packedCol, y.x, co, N, K, B, 1, false, waveTile)) {
+                    if (timer) timer->path = "wmma";
+                } else {
+                    int step = batched ? B : 1;
+                    for (int i = 0; i < B; i += step)
+                        gpu::mixedGemm(dev, mode, packedW, packedCol + i * len, y.x + i * co * N, co, N, K, step);
+                }
             } else if (batched)
                 gpu::batchedGemm(dev, wx, col, y.x, co, N, K, B, true);
             else
                 for (int i = 0; i < B; i++)
                     gemm(wx, col + i * len, y.x + i * co * N, co, N, K);
+            if (timer) {
+                // Logical view sizes, not the allocator's peak usage.
+                timer->columnBytes = (col && col != x.x ? size_t(B) * len * sizeof(float) : 0) +
+                    (packedCol ? size_t(B) * (padded ? paddedLen : len) * sizeof(uint16_t) : 0);
+            }
+            if (shared)
+                *shared = {col, packedCol};
             record([=, this] {
                 if (native) {
                     native->backward(dev, nativeScratch, x, w, y);
@@ -392,7 +460,15 @@ struct Graph {
                     while (parts < 64 && N / parts >= 768 && N % (parts * 16) == 0)
                         parts *= 2;
                 }
-                int dcWidth = x.g && !simple ? len : 0;
+                if (padded && N % (parts * 16)) parts /= 2;
+                bool small = smallDx && s == 1 && mixed && x.h == 40 && x.w == 40;
+                bool direct = directDx3x3 && x.g && k == 3 && (N >= 4096 || small) &&
+                              ci <= dxMaxChannels && co <= dxMaxChannels;
+                bool directDx = direct && s == 1 && !mixed && ci % 16 == 0 && co % 8 == 0;
+                bool stride2 = waveStride2 && s == 2 && x.h == 2 * y.h && x.w == 2 * y.w;
+                bool directWave = direct && (s == 1 || stride2) && mixed && waveDx && mode == 16 &&
+                                  gpu::supportsWaveInput3x3(ci, co, small ? N : y.w, B);
+                int dcWidth = x.g && !simple && !directDx && !directWave ? len : 0;
                 if (parts > 1 && splitKBudget > 0) {
                     // Budget partial dW matrices across a full tile. Halving retains
                     // the original alignment and never drops an image.
@@ -409,16 +485,40 @@ struct Graph {
                     scratch = convWorkspace(scratchFloats);
                 } else {
                     tile = 1;
-                    if (x.g && !simple)
-                        scratch = tmp.alloc(len);
+                    if (dcWidth)
+                        scratch = tmp.alloc(dcWidth);
                 }
+                if (timer)
+                    timer->scratchBytes = sizeof(float) * size_t(tile) *
+                        max(dcWidth, tile * parts > 1 ? w.size() * parts : 0);
                 gpu::SplitWeightBatch group(tmp, groupedSplitK && tile > 1 && parts > 1 ? tile * parts : 0);
                 auto packedDy = mixed ? gpu::pack(tmp, y.g, y.size(), mode) : nullptr;
+                uint16_t *transposed = nullptr;
+                // A small weight transpose makes each subsequent wave load a
+                // contiguous 16-element fragment instead of 16 strided values.
+                bool useTranspose = transposeDx && !directWave && waveDx && mixed && mode == 16 && x.g &&
+                                    N <= 1600 && (N | co | K) % 16 == 0 && B > 1;
+                if (directWave || useTranspose) {
+                    transposed = reinterpret_cast<uint16_t *>(tmp.alloc(w.size() / 2));
+                    run(w.size(), GPU_LAMBDA(int j) { transposed[(j % K) * co + j / K] = packedW[j]; });
+                }
                 for (int i = 0; i < B; i += tile) {
                     int count = min(tile, B - i);
                     auto dy = y.g + i * co * N;
                     auto dy16 = mixed ? packedDy + i * co * N : nullptr;
-                    if (parts > 1) {
+                    bool waveWeight = padded || (waveDw && mixed && mode == 16 &&
+                        gpu::tryWaveProduct<gpu::WaveOp::WeightGrad>(
+                            dy16, packedCol + i * len, count * parts > 1 ? scratch : w.g,
+                            co, K, N, count, parts, count * parts == 1));
+                    if (timer) {
+                        timer->weightBatches += count;
+                        if (waveWeight) timer->waveWeights += count;
+                        if (x.g) timer->inputBatches += count;
+                    }
+                    if (padded) {
+                        gpu::paddedWeight3x3(dy16, packedCol + i * paddedLen, count * parts > 1 ? scratch : w.g,
+                                             co, ci, x.h, x.w, count, parts);
+                    } else if (!waveWeight && parts > 1) {
                         bool grouped = false;
                         if (groupedSplitK && count > 1) {
                             grouped = mixed
@@ -436,10 +536,11 @@ struct Graph {
                             gpu::splitWeightGrad(dev, mixed ? mode : 0, grad, input,
                                                  scratch + j * parts * w.size(), co, K, N, parts);
                         }
-                    } else if (mixed)
-                        gpu::mixedGemm(dev, mode, dy16, packedCol + i * len, count > 1 ? scratch : w.g,
-                                       co, K, N, count, false, false, true, count > 1 ? 0 : 1);
-                    else if (count > 1)
+                    } else if (mixed) {
+                        if (!waveWeight)
+                            gpu::mixedGemm(dev, mode, dy16, packedCol + i * len, count > 1 ? scratch : w.g,
+                                           co, K, N, count, false, false, true, count > 1 ? 0 : 1);
+                    } else if (count > 1)
                         gpu::batchedGemm(dev, dy, col + i * len, scratch, co, K, N, count, false, false, true);
                     else
                         gemm(dy, col + i * len, w.g, co, K, N, false, true, 1);
@@ -453,10 +554,28 @@ struct Graph {
                     }
                     if (!x.g)
                         continue;
+                    if (directWave) {
+                        if (timer) timer->waveInputs += count;
+                        if (stride2)
+                            gpu::stride2Wave3x3(transposed, dy16, x.g + i * ci * x.hw(), count, ci, co, y.h, y.w);
+                        else
+                            gpu::spatialWave3x3(transposed, dy16, x.g + i * ci * N, count, ci, co, x.h, x.w);
+                        continue;
+                    }
+                    if (directDx) {
+                        gpu::inputGrad3x3(wx, dy, x.g + i * ci * N, count, ci, co, x.h, x.w);
+                        continue;
+                    }
                     float *dc = simple ? x.g + i * len : scratch;
-                    if (mixed)
-                        gpu::mixedGemm(dev, mode, packedW, dy16, dc, K, N, co, count, true, true, false, simple ? 1 : 0);
-                    else if (count > 1)
+                    if (mixed) {
+                        bool waveInput = waveDx && mode == 16 &&
+                            (useTranspose ? gpu::tryWaveProduct(transposed, dy16, dc, K, N, co, count, 1, simple)
+                                          : gpu::tryWaveProduct<gpu::WaveOp::InputGrad>(
+                                                packedW, dy16, dc, K, N, co, count, 1, simple));
+                        if (timer && waveInput) timer->waveInputs += count;
+                        if (!waveInput)
+                            gpu::mixedGemm(dev, mode, packedW, dy16, dc, K, N, co, count, true, true, false, simple ? 1 : 0);
+                    } else if (count > 1)
                         gpu::batchedGemm(dev, wx, dy, dc, K, N, co, count, true, true, false, simple ? 1 : 0);
                     else
                         gemm(wx, dy, dc, K, N, co, true, false, simple ? 1 : 0);
@@ -529,11 +648,16 @@ struct Graph {
              m = param(name + ".running_mean", {C}, 0, false),
              v = param(name + ".running_var", {C}, 1, false);
         bool training = train && !params.at(name + ".weight").frozen;
+        // A retried backward still needs training-mode BN and parameter
+        // gradients. The first pass already updated the running statistics.
+        bool updateRunning = training && !replay;
         // Multiple blocks keep high-resolution, low-channel maps parallel. The
         // second pass combines partial sums in fixed order, once per channel.
         int tiles = parallelBN && training && M >= 8192 && C <= 256 ? min(64, (M + 2047) / 2048) : 1;
-        float *stats = tmp.alloc((tiles > 1 ? 4 : 2) * C);
+        bool fused = fusedBN && waveBN && tiles > 1 && N % 4 == 0;
+        float *stats = tmp.alloc((tiles > 1 && !fused ? 4 : 2) * C);
         float *partial = tiles > 1 ? tmp.alloc(2 * C * tiles) : nullptr;
+        bool wave = waveBN && training;
         auto reduce = GPU_LAMBDA(int c, bool rev, int tile, int tiles, float &sum, float &square) {
             GPU_SHARED float s[256], ss[256];
             int t = gpu::lane();
@@ -553,6 +677,12 @@ struct Graph {
                         d += f * f;
                     }
                 }
+            if (wave) {
+                gpu::sumPair256(a, d);
+                sum = a;
+                square = d;
+                return;
+            }
             s[t] = a;
             ss[t] = d;
             gpu::barrier();
@@ -582,7 +712,7 @@ struct Graph {
                 } else {
                     stats[c] = mean;
                     stats[C + c] = inv;
-                    if (training) {
+                    if (updateRunning) {
                         m.x[c] = .97f * m.x[c] + .03f * mean;
                         v.x[c] = .97f * v.x[c] + .03f * var * M / max(M - 1, 1);
                     }
@@ -625,12 +755,39 @@ struct Graph {
                     partial[C * tiles + block] = square;
                 }
             });
-            run(C, GPU_LAMBDA(int c) {
+            if (fused) {
+                // Every wave combines the same partials in the original order.
+                // Only the first thread for each channel updates persistent state.
+                int blocks = (M + 1023) / 1024;
+                gpu::runBlocks(C * blocks, GPU_LAMBDA(int idx) {
+                    int block = idx / 256, c = block / blocks, t = gpu::lane();
+                    float sum = 0, square = 0, mean, inv;
+                    for (int j = t % 32; j < tiles; j += 32) {
+                        sum += partial[c * tiles + j];
+                        square += partial[(C + c) * tiles + j];
+                    }
+                    gpu::sumPair32(sum, square);
+                    gpu::broadcastPair32(sum, square);
+                    int j = (block % blocks * 256 + t) * 4;
+                    finalize(c, rev, sum, square, j == 0, mean, inv);
+                    if (j >= M) return;
+                    int i = (j / N * C + c) * N + j % N;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        apply(i + k, c, rev, mean, inv, sum, square);
+                });
+                return;
+            }
+            int lanes = wave ? 32 : 1;
+            run(C * lanes, GPU_LAMBDA(int i) {
+                int c = i / lanes, lane = i % lanes;
                 float sum = 0, square = 0, mean, inv;
-                for (int t = 0; t < tiles; ++t) {
+                for (int t = lane; t < tiles; t += lanes) {
                     sum += partial[c * tiles + t];
                     square += partial[(C + c) * tiles + t];
                 }
+                if (wave) gpu::sumPair32(sum, square);
+                if (lane) return;
                 finalize(c, rev, sum, square, true, mean, inv);
                 if (rev) {
                     stats[2 * C + c] = sum;
@@ -648,9 +805,10 @@ struct Graph {
         endLayer(timer);
         return y;
     }
-    T conv(T x, Str p, int c, int k = 1, int s = 1, bool act = true, bool dw = false) {
+    T conv(T x, Str p, int c, int k = 1, int s = 1, bool act = true, bool dw = false,
+           HeadColumns *shared = nullptr) {
         // This intermediate is private to BN, so its gradient has exactly one writer.
-        T z = raw(x, p + ".conv", c, k, s, dw, false, 0, false, directGrad);
+        T z = raw(x, p + ".conv", c, k, s, dw, false, 0, false, directGrad, shared);
         return bn(z, p + ".bn", act, directGrad);
     }
     T transpose(T x, Str p) {

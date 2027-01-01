@@ -1,4 +1,5 @@
 #pragma once
+#include "attention.hpp"
 
 inline T Network::cv(T x, Str p, int c, int k, int s, bool act, bool dw) {
     return g.conv(x, p, c, k, s, act, dw);
@@ -6,6 +7,14 @@ inline T Network::cv(T x, Str p, int c, int k, int s, bool act, bool dw) {
 inline T Network::attention(T x, Str p) {
     int heads = max(1, x.c / 64), d = x.c / heads, k = d / 2, N = x.hw(), B = x.n * heads;
     T t = cv(x, p + ".qkv", 2 * x.c, 1, 1, false);
+    auto *timer = g.startLayer(p, "attention", x, x.c, 1, 1);
+    if (g.batchAttention && g.train && k > 0 && (2 * k + d) * heads == t.c) {
+        if (timer) timer->path = g.attentionTile && g.attentionTile < N ? "tiled" : "batched";
+        T v = g.slice(t, 2 * k, d, heads);
+        T y = batchAttention(g, t, v, heads);
+        g.endLayer(timer);
+        return cv(g.add(y, cv(v, p + ".pe", x.c, 3, 1, false, true)), p + ".proj", x.c, 1, 1, false);
+    }
     T q = g.slice(t, 0, k, heads), key = g.slice(t, k, k, heads), v = g.slice(t, 2 * k, d, heads);
     T a = g.tensor(B, 1, N, N), y = g.tensor(x.n, x.c, x.h, x.w);
     float scale = 1 / sqrtf(k);
@@ -43,6 +52,7 @@ inline T Network::attention(T x, Str p) {
             g.gemm(q.x + i * k * N, a.g + i * N * N, key.g + i * k * N, k, N, N, false, false, 1);
         }
     });
+    g.endLayer(timer);
     return cv(g.add(y, cv(v, p + ".pe", x.c, 3, 1, false, true)), p + ".proj", x.c, 1, 1, false);
 }
 inline T Network::psa(T x, Str p) {
@@ -73,10 +83,13 @@ inline T Network::block(T x, Str p, Str type, int c, int n, YAML::Node args) {
     require(type == "C2f" || type == "C3k2" || type == "C2PSA", "unknown module " + type);
     int h = c * (args.size() > 2 ? args[2].as<float>() : .5f);
     auto t = cv(x, p + ".cv1", 2 * h);
-    vector<T> a = {g.slice(t, 0, h), g.slice(t, h, h)};
+    // C2f and C3k2 concatenate both halves in their original order. Only the first
+    // bottleneck needs the second half as a separate contiguous tensor.
+    bool compact = (g.compactC2f && type == "C2f") || (g.compactC3k2 && type == "C3k2");
+    vector<T> a = compact ? vector<T>{t} : vector<T>{g.slice(t, 0, h), g.slice(t, h, h)};
     bool flag = args.size() > 1 && args[1].as<bool>();
     for (int i = 0; i < n; i++) {
-        T y = a.back();
+        T y = compact && i == 0 ? g.slice(t, h, h) : a.back();
         Str m = p + ".m." + to_string(i);
         if (type == "C2PSA") {
             a.back() = psa(y, m);

@@ -1,5 +1,7 @@
 # W7900D 验证记录
 
+[12 个 Nano 模型训练测速（2027-01-01）](nano-speed-w7900d.md)记录了通用优化与各模型专用参数的吞吐对比、样本数量和复测方法。下文保留历次功能与精度验证记录。
+
 服务器为 AMD Radeon Pro W7900D，架构 gfx1100，HIP 报告 49136 MiB 显存。参考版本为 ultralytics 8.4.259。链接检查显示程序使用 libamdhip64、librocblas 和 libMIOpen，没有链接 libtorch 或 libpython。
 
 - 17 个 Nano 组合均从官方 .pt 启动，按任务使用官方默认数据集，FP16 前向卷积，batch=2、epochs=1。分类使用 224，其余使用 640。关闭增强，AdamW 学习率 0.0001。每组均完成训练、验证和权重写入。分类从原 1000 类切换到 ImageNet10，重置输出层的权重和偏置。

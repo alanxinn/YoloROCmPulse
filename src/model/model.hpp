@@ -31,6 +31,7 @@ struct Network {
     T bottle(T x, Str p, bool skip, int hidden);
     T c3(T x, Str p);
     T block(T x, Str p, Str type, int c, int n, YAML::Node args);
+    T towerTail(T x, const Str &p, int h, int out, float init);
     T tower(T x, Str p, int h, int out, float init = 0);
     vector<T> detect(vector<T> xs, Str p, bool one);
     Predictions head(vector<T> xs, Str p, YAML::Node a);

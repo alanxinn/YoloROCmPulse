@@ -20,9 +20,29 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 
 ### 训练性能分析
 
-训练默认开启并行加载、标签缓存、HSV 查表、字节输入、异步上传、批量 GEMM、并行 TAL 和 BN、Split-K 及多图合并、权重缓存、直接写梯度、3×3 卷积优化和工作区复用。`workers` 和 `loader_workers` 默认均为 8，训练批量仍为 16。
+训练默认开启并行加载、标签缓存、HSV 查表、字节输入、异步上传、批量 GEMM、并行 TAL 和 BN、Split-K 及多图合并、权重缓存、直接写梯度、3×3 卷积优化和工作区复用。通用配置使用 `workers=8`、`loader_workers=8` 和 `batch=16`。
 
-`amp_backward`、`hip_graph`、`miopen_conv` 和性能诊断默认关闭，`split_k_budget=0`。可用命令行或 `cfg` 覆盖，配置写入 `args.yaml` 或 `resume.yaml`。独立 `val` 保留原默认值。关闭 `uint8_input` 会关闭 `async_upload`，关闭 `conv3x3` 会关闭 `spatial3x3`。下表列出各参数的用法。
+在 `gfx1100` 上使用 FP16、`batched_gemm=True` 和大于 1 的批量时，训练默认启用 `wave_forward`。输入尺寸为 640 且未启用 MIOpen 卷积时，YOLOv8n、YOLO11n、YOLO26n 的检测、实例分割、姿态估计和旋转框检测模型（共 12 个）会自动启用混合精度反向、异步标注上传、延迟损失回读、WMMA 反向、带边框输入、融合 BN 和小图权重转置，通用 `split_k_budget=64`。其他配置默认保留 FP32 反向和 `split_k_budget=0`。混合精度和归约顺序会影响浮点结果。用 `amp_backward=False` 保留 FP32 反向，用 `wave_forward=False` 关闭自动选择这套配置。
+
+在 AMD Radeon PRO W7900D（`gfx1100`）上使用上述 FP16、640、WMMA 前反向配置并指定 `batch=8` 时，训练器按模型自动补充下表中的参数。普通训练无需调参缓存。例如 `yolo train model=yolo11n.pt data=coco.yaml batch=8 imgsz=640 amp=fp16`。YOLOv8n 的检测、分割和姿态沿用通用配置。
+
+| 模型 | 自动补充的参数 |
+|---|---|
+| YOLO11n、YOLO11n-seg | `batch_attention=True compact_c3k2=True` |
+| YOLO26n | `batch_attention=True loader_workers=4` |
+| YOLO26n-seg | `batch_attention=True` |
+| YOLO11n-pose | `batch_attention=True split_k_budget=128` |
+| YOLO26n-pose | `batch_attention=True packed_rle=True` |
+| YOLOv8n-obb、YOLO11n-obb | `obb_tiles_mib=1024` |
+| YOLO26n-obb | `obb_tiles_mib=1024 batch_attention=True` |
+
+用 `nano_defaults=False` 关闭上表的自动选择，保留通用优化和手动设置。OBB 图块缓存按需使用最多 1 GiB 主机内存，可用 `obb_tiles_mib=0` 单独关闭。
+
+[W7900D 上 12 个 Nano 模型的训练测速](reports/nano-speed-w7900d.md)使用显式参数复测了上表的配置。相对通用优化，6 个检测、分割和姿态模型提升 3.65%～12.36%，3 个旋转框模型提升 71.67%～72.71%。其余 3 个模型只测了通用配置。前三类任务各用 5,000 张图，旋转框用 1,411 张图。
+
+命令行或 `cfg` 指定的值优先，配置写入 `args.yaml` 或 `resume.yaml`。沿用旧配置时，显式的 `amp_backward=False` 会保留原反向精度。独立 `val` 保留原默认值。`hip_graph`、`miopen_conv` 和性能诊断默认关闭。关闭 `uint8_input` 会关闭 `async_upload`，关闭 `conv3x3` 会关闭 `spatial3x3`。
+
+启用 FP16 反向时，检测和实例分割的损失缩放初始值与上限均为 16384，姿态模型初始值为 8192。FP16 梯度溢出后，训练器将缩放减半，按原增强顺序重算当前梯度累积组，BN 运行统计只更新一次。缩放降到 1 后梯度仍异常时进入非有限值恢复流程。连续成功更新 2000 次后，缩放可翻倍至上限。断点续训恢复缩放和连续成功次数，旧检查点缺失该计数时从零开始，缩放超过当前上限时按上限恢复。
 
 | 参数 | 作用 |
 |---|---|
@@ -31,7 +51,7 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 | `profile=True` | 按轮写入 `profile.csv`，统计训练吞吐、数据准备、预取等待、图片上传、前向、损失、TAL、反向、优化器与 EMA、验证和保存耗时。 |
 | `check_data=True` | 按批写入 `batches.csv`，记录增强后的像素和标签指纹。同一构建下核对数据顺序及增强结果。计算指纹有额外开销，正式测速时关闭。 |
 | `batched_gemm=True` | 普通卷积使用 rocBLAS 批量矩阵乘法，反向分块累加权重梯度，各层默认共用 144 MiB 工作区。单图保留原路径。浮点累加顺序可能产生微小差异。 |
-| `parallel_tal=True` | Detect 按目标并行筛选候选点并解决匹配冲突，支持 Top-1 和 Top-10。其他任务沿用原匹配逻辑。 |
+| `parallel_tal=True` | 检测、实例分割、姿态与旋转框任务共用并行候选筛选和冲突处理。YOLO26 分割先取 21 或 30 个候选再按掩码重排，姿态保留关键点评分和尺度筛选。设为 `False` 可对照串行匹配。 |
 | `parallel_bn=True` | 对每通道至少 8192 个元素、通道数不超过 256 的训练层，分块计算 BatchNorm 的统计量和反向梯度。验证和冻结层保留原路径。 |
 | `split_k=True` | 对空间维度较大、权重较少的普通卷积，将权重梯度的空间求和拆成等长片段，复用批量 GEMM 工作区并按固定顺序累加。 |
 | `amp_backward=True` | 在 FP16/BF16 训练中复用低精度卷积输入和权重，反向矩阵乘法使用低精度操作数、FP32 累加。可节省显存，实际速度取决于 GPU 和矩阵形状。FP32 训练不受影响。 |
@@ -44,10 +64,21 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 | `reuse_workspace=True` | FP32 反向训练时，各层的低精度前向输入共用卷积工作区。工作区由 64 MiB 增至 144 MiB，反向可以处理更大的分块。混合精度反向和超出容量的输入仍单独分配。 |
 | `spatial3x3=True` | 步长为 1 的普通 3×3 卷积按输入像素展开，每个像素只做一次精度转换。反向按同一位置收集九个偏移的梯度。 |
 | `grouped_split_k=True` | 将同一分块内多张图片的 Split-K 权重梯度合并为一次 rocBLAS 调用。关闭 `split_k` 或 `batched_gemm` 会关闭合并。硬件或接口不支持时退回逐图计算。 |
-| `split_k_budget=64` | 在 Split-K 开启时，按工作区能容纳的图片数限制分片总数。每张图至少保留一份，默认 0 不限制。调整分片数可能改变浮点累加误差。 |
+| `split_k_budget=64` | 在 Split-K 开启时，按工作区能容纳的图片数限制分片总数。每张图至少保留一份，设为 0 不限制。调整分片数可能改变浮点累加误差。 |
+| `gather_upsample=True` | 默认关闭。两倍最近邻上采样反向时，每个输入元素汇总对应的 2×2 梯度，保留其他分支的贡献。双线性插值和其他倍率沿用原路径。 |
+| `compact_c2f=True` | 默认关闭。C2f 拼接直接使用完整的首层输出，只为首个瓶颈块单独提取后半通道。C3k2 和 C2PSA 不受影响。 |
+| `share_head_cols=True` | 默认关闭。训练 YOLOv8 检测头时，框和分类分支的首层卷积共享同一份展开和精度转换结果。使用 MIOpen 原生卷积时不共享。 |
+| `async_gt=True` | 前向计算前将目标标注复制到双缓冲的页锁定内存，异步上传，计算损失前等待就绪。空标注跳过上传，稠密标签和分割掩码沿用原路径。 |
+| `defer_loss=True` | 将各批损失和正样本数随梯度范数一起回读，更新参数前检查每批损失。输出进度或积累满 64 批时提前取回。验证仍逐批检查。 |
+| `wave_bn=True`、`fused_bn=True` | 训练 BN 使用 32 线程归约，满足对齐要求时合并多块统计量汇总和归一化。 |
+| `wave_forward`、`wave_dw`、`wave_dx` | 在 gfx1100 上分别用 WMMA 计算 FP16 卷积前向、权重梯度、输入梯度，均用 FP32 累加。后两项需开启 `amp_backward`。不适用的形状沿用原矩阵乘法。 |
+| `direct_dx3x3`、`wave_stride2`、`small_dx` | 在输出面积至少 4096 的普通 3×3 卷积中直接求输入梯度，跳过 dCol。步长 1 支持 FP32 和 WMMA，步长 2 仅支持 WMMA。输入输出通道上限 `dx_max_channels` 默认为 80。上述 12 个模型的完整配置还会启用 `small_dx`，覆盖步长 1 的 40×40 特征图。 |
+| `padded3x3`、`transpose_dx` | 在支持的 3×3 卷积中让前向和权重梯度复用一份带边框的输入。在输出面积不超过 1600 时，先转置权重再计算输入梯度。 |
+| `cache_images_mib=0` | 默认不缓存解码图像。正值限制训练图像缓存占用的主机内存，单位 MiB。超出预算的图像按需解码。 |
+| `val_prefetch=True` | 训练中的验证默认跟随 `prefetch`。独立验证可指定 `val_prefetch=True loader_workers=8` 并行加载下一批。 |
 | `hip_graph=True` | 用 HIP Graph 重放梯度范数计算。动态损失缩放或累积次数导致系数变化时重建。 |
 | `miopen_conv=True` | 对 3×3 普通卷积按形状缓存 MIOpen 方案。FP32 训练使用原生前反向，AMP 保留原前向，仅替换 FP32 反向。开启 AMP 反向时优先使用原混合精度路径。无法创建方案时回退并记录日志。 |
-| `profile_layers=100` | 从每轮第一批开始每 100 批记录卷积、深度卷积、BN 的前反向耗时到 `layers.csv`。0 表示关闭。采样批次末尾有一次额外同步。 |
+| `profile_layers=100` | 从每轮第一批开始每 100 批采样卷积、深度卷积、BN、注意力和 RLE 层的前反向耗时。0 表示关闭。采样批次末尾有一次额外同步。 |
 
 `profile.csv` 的耗时单位为毫秒。预取准备与 GPU 计算可重叠，`prefetch_wait_ms` 只计主线程等待预取的时间。`tal_ms` 已包含在 `loss_total_ms` 中，标签上传也计入损失阶段。`train_ms` 不含验证和保存。各阶段耗时不能直接相加。
 
@@ -68,11 +99,47 @@ yolo val model=runs/exp/weights/best.safetensors data=coco8.yaml
 .\tools\train-speed.ps1 -Compare hotspots -Images 5000 -Batch 8 -LoaderWorkers 8 -Epochs 1 -SkipEpochs 0
 # 在 spatial 组基础上对比多图合并，再限制分片数。GroupedFallbacks 记录是否发生回退
 .\tools\train-speed.ps1 -Compare weightgrad -SplitKBudget 64 -Images 5000 -Batch 8 -LoaderWorkers 8 -Epochs 1 -SkipEpochs 0
+# 以 grouped 组为基线，分别测试上采样、C2f、检测头共享和三项全开，第二次倒序运行
+.\tools\train-speed.ps1 -Compare features -Images 5000 -Batch 8 -LoaderWorkers 8 -Epochs 1 -SkipEpochs 0 -Repeat 2
+# 以 grouped 组为基线，分别比较 GT、Loss、GT + Loss、BN、输入梯度和第二阶段全开
+.\tools\train-speed.ps1 -Compare phase2 -Images 5000 -Batch 8 -LoaderWorkers 8 -Epochs 1 -SkipEpochs 0 -Repeat 2
+# 比较原 grouped 配置和当前训练默认值。改用 -Compare wmma 可分步测试前向、反向及组合
+.\tools\train-speed.ps1 -Compare optimized -Images 5000 -Batch 8 -Epochs 1 -SkipEpochs 0 -Repeat 2
 ```
 
-`-Compare` 还支持 `prefetch`（默认）、`gemm`、`tal`、`both`、`all`（原五组对照）、`loader`、`gpu`、`graph` 和 `native`。调优时可传 `-BatchSizes 4,8,16,24,32,48,64 -ThreadCounts 4,6,8`。原始记录在 `tuning.csv`，无溢出的候选按吞吐中位数写入 `ranking.csv`。不同 batch 会影响归一化统计、梯度累积和更新次数。调优结果只用于速度选择。
+`-Compare` 还支持 `prefetch`（默认）、`gemm`、`tal`、`both`、`all`（原五组对照）、`loader`、`gpu`、`graph` 和 `native`。调优时可传 `-BatchSizes 4,8,16,24,32,48,64 -ThreadCounts 4,6,8`。原始记录在 `tuning.csv`。`ranking.csv` 按吞吐中位数排序，排除跳过更新、发生内核回退或重复测试间更新次数不一致的配置。不同 batch 会影响归一化统计、梯度累积和更新次数。调优结果只用于速度选择。
 
-固定配置对照写入 `summary.csv`。可用 `-LayerInterval 100 -ProfileStages` 单独定位热点，或用 `-CheckData` 核对 GPU 实际归一化输入和标注。测速时关闭这些诊断。检查 `Steps`、`Overflows`、`NativeFallbacks` 和训练损失。输入指纹一致不能保证浮点运算结果或最终精度一致。
+固定配置对照写入 `summary.csv`。可用 `-LayerInterval 100 -ProfileStages` 单独定位热点，或用 `-CheckData` 核对 GPU 实际归一化输入和标注。测速时关闭这些诊断。`Retries` 记录 AMP 溢出重算次数，耗时计入训练时间，`Overflows` 只统计跳过的更新。还需检查 `Steps`、`NativeFallbacks`、`GroupedFallbacks` 和训练损失。输入指纹一致不能保证浮点运算结果或最终精度一致。
+
+### 12 个 Nano 模型的性能分析与调优
+
+以下命令使用同一构建目录的程序和运行时，默认覆盖检测、分割、姿态和旋转框。需要本地权重及 COCO、COCO Keypoints、DOTA v1 数据集。可加 `--models yolo26n-pose yolo11n-obb` 只运行指定模型。
+
+```powershell
+. .\build-windows-rocm-10.2.0\WindowsEnvironment.ps1
+py tools/nano-speed.py profile --images 512
+py tools/nano-speed.py tune --images 512 --repeat 2
+py tools/nano-speed.py profile --images 512 --cached
+py tools/nano-speed.py compare --images 512 --repeat 3
+```
+
+- `profiles.csv` 汇总等待、解码、增强、GPU 阶段耗时和热点层。解码时间含文件读取和原图缓存查询，增强时间包含标注处理。两项均为线程累计值。掩码重排属于 TAL，掩码损失及 RLE 前向属于总损失。各阶段有重叠。
+- `layers.csv` 包含前向路径、反向 WMMA 实际覆盖的图像数和卷积中间矩阵、工作区的逻辑字节数。共享缓冲可多次计入，这些数值无法表示显存峰值。
+- 普通 `profile` 使用训练默认值。`tune`、`compare` 和 `profile --cached` 使用 `nano_defaults=False`，避免自动配置干扰基线或叠加到候选参数上。通过复核的缓存配置也包含此开关。
+- `tune` 先用通用配置预热一轮，再按组尝试可选配置，固定 FP16、种子 42、默认 batch 8 和输入尺寸 640。每次从同一份权重开始，独立核对增强后输入，再交替跑基线和候选配置。真正跳过更新、回退或统计异常时不采纳该次结果。自动重算会计入总训练时间并单独记录。只有每组配对都更快且吞吐比中位数至少提升 2% 才缓存候选，否则写空配置。训练统计检查无法替代验证集精度测试。
+- `tune` 和 `compare` 在 `summary.csv` 中分别列出基线和候选吞吐中位数。无候选时仍重复实测基线，标记为 `baseline_only`，提升率留空。失败模型标记为 `failed` 并记录原因。只有通过复核的行提供 `cfg`。
+- `runs/nano-speed` 下的 `summary.csv` 给出匹配 GPU、程序、模型、样本清单和训练参数的缓存路径。正式训练时用 `cfg=<该路径>` 加载，后置命令行选项可覆盖。更换样本数后需重新调优，DOTA 最多取本地可用张数。多次测量的单轮耗时不含验证与保存。
+
+除上表自动启用的参数外，以下选项默认关闭。`wave_tile=0` 保留原有内核选择。各项也可以单独开启对照。
+
+| 参数 | 作用 |
+|---|---|
+| `obb_tiles_mib=1024`、`obb_grad=True` | 限制翻转缩放后的训练图块缓存预算，单位 MiB。ProbIoU 一次计算五个偏导，近奇异矩阵回退。 |
+| `packed_rle=True` | YOLO26 姿态合并两个头的 RealNVP 批次，排除不可见点，保留各头独立归一化。 |
+| `async_masks=True async_gt=True` | 分割归属图随标注异步上传。 |
+| `batch_attention=True attention_tile=128` | 跨头批量矩阵乘法和并行 Softmax。分块时反向重算注意力，设为 0 可保留完整矩阵。 |
+| `compact_c3k2=True` | 复用 C3k2 的完整输入，减少切片。 |
+| `wave_tile=16` 或 `32` | 对齐条件满足时调整 WMMA 前向输出分块宽度。 |
 
 ## 全量验证
 

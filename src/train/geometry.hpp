@@ -13,6 +13,21 @@ GPU_HD inline bool inMaskBox(Box box, int p, int w, int h, int size) {
     return col >= (box.x - box.w * .5f) * w / size && col < (box.x + box.w * .5f) * w / size &&
            row >= (box.y - box.h * .5f) * h / size && row < (box.y + box.h * .5f) * h / size;
 }
+struct MaskCrop {
+    int left, top, width, height;
+    GPU_HD int area() const { return width * height; }
+    GPU_HD int pixel(int offset, int pitch) const {
+        return (top + offset / width) * pitch + left + offset % width;
+    }
+};
+// For integer pixels in [lo, hi) both clipped endpoints round up.
+GPU_HD inline MaskCrop maskCrop(Box box, int w, int h, int size) {
+    float l = (box.x - box.w * .5f) * w / size, r = (box.x + box.w * .5f) * w / size;
+    float t = (box.y - box.h * .5f) * h / size, b = (box.y + box.h * .5f) * h / size;
+    if (!(l < r && t < b)) return {};
+    int x = int(ceilf(fminf(w, fmaxf(0, l)))), y = int(ceilf(fminf(h, fmaxf(0, t))));
+    return {x, y, int(ceilf(fminf(w, fmaxf(0, r)))) - x, int(ceilf(fminf(h, fmaxf(0, b)))) - y};
+}
 GPU_HD inline float iou(Box a, Box b, bool ciou = false) {
     float l = fmaxf(a.x - a.w / 2, b.x - b.w / 2), r = fminf(a.x + a.w / 2, b.x + b.w / 2),
           t = fmaxf(a.y - a.h / 2, b.y - b.h / 2), d = fminf(a.y + a.h / 2, b.y + b.h / 2);
@@ -55,6 +70,23 @@ struct Grid {
         if (R == 1)
             return t.x[t.at(b, side, p)];
         float hi = -INFINITY, s = 0, v = 0;
+        if (R == 16 && !pr) {
+            // Decode only needs the expectation. Keep the logits across the
+            // maximum and softmax passes instead of rereading strided channels.
+            float logits[16];
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                logits[k] = t.x[t.at(b, side * 16 + k, p)];
+                hi = fmaxf(hi, logits[k]);
+            }
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                float z = expf(logits[k] - hi);
+                s += z;
+                v += z * k;
+            }
+            return v / s;
+        }
         for (int k = 0; k < R; k++)
             hi = fmaxf(hi, t.x[t.at(b, side * R + k, p)]);
         for (int k = 0; k < R; k++) {
@@ -79,7 +111,8 @@ struct Grid {
                 a = (sig(a) - .25f) * 3.14159265f;
         }
         float dx = (r - l) * s / 2, dy = (d - u) * s / 2;
-        return {x + dx * cosf(a) - dy * sinf(a), y + dy * cosf(a) + dx * sinf(a), fmaxf(.001f, (r + l) * s),
-                fmaxf(.001f, (u + d) * s), a};
+        float w = fmaxf(.001f, (r + l) * s), h = fmaxf(.001f, (u + d) * s);
+        if (!rot) return {x + dx, y + dy, w, h, 0};
+        return {x + dx * cosf(a) - dy * sinf(a), y + dy * cosf(a) + dx * sinf(a), w, h, a};
     }
 };

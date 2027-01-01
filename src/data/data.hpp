@@ -3,6 +3,8 @@
 #include "data/paths.hpp"
 #include "data/loader.hpp"
 #include <array>
+#include <atomic>
+#include <chrono>
 #include "io/image.hpp"
 #include "io/yaml.hpp"
 
@@ -18,12 +20,31 @@ struct Object {
     float x = 0, y = 0, w = 0, h = 0, angle = 0;
     float pts[3 * 64]{};
 };
+struct LoaderStats {
+    using Clock = std::chrono::steady_clock;
+    double decode = 0, transforms = 0;
+    size_t tiles = 0, hits = 0;
+    void operator+=(const LoaderStats &s) {
+        decode += s.decode;
+        transforms += s.transforms;
+        tiles += s.tiles;
+        hits += s.hits;
+    }
+};
 struct Batch {
     int n, S;
     V pixels, dense, masks, owner;
     vector<uint8_t> pixels8;
-    gpu::ImageStaging *staging = nullptr;
+    gpu::UploadStaging *staging = nullptr;
     vector<Object> gt;
+    LoaderStats stats;
+    vector<int> visiblePoints;
+    void indexVisiblePoints(int nk) {
+        visiblePoints.clear();
+        for (int m = 0; m < int(gt.size()); ++m)
+            for (int k = 0; k < nk; ++k)
+                if (gt[m].pts[3 * k + 2] > 0) visiblePoints.push_back(m * nk + k);
+    }
     T input(Graph &g) const {
         auto t = g.tensor(n, 3, S, S, false);
         if (!staging && pixels8.empty()) {
@@ -32,9 +53,10 @@ struct Batch {
         }
         // Each HWC image is followed by a byte indicating whether BGR is kept.
         const uint8_t *src;
-        if (staging)
-            src = staging->upload(size_t(n) * (3 * S * S + 1));
-        else {
+        if (staging) {
+            staging->submit(size_t(n) * (3 * S * S + 1));
+            src = staging->waitDevice();
+        } else {
             auto buf = reinterpret_cast<uint8_t *>(g.tmp.alloc((pixels8.size() + 3) / 4));
             gpu::uploadBytes(buf, pixels8.data(), pixels8.size());
             src = buf;
@@ -50,7 +72,32 @@ struct Batch {
             t.x[dst + plane] = lut[row[3 * p + 1]];
             t.x[dst + 2 * plane] = lut[row[3 * p + 2 - first]];
         });
+        if (staging) staging->finishUse();
         return t;
+    }
+};
+// GT transfers are submitted before the forward pass. Keep them out of the
+// graph's temporary arena, which the preceding backward pass may still read.
+struct AnnotationUploads {
+    std::array<unique_ptr<gpu::UploadStaging>, 2> slots;
+    gpu::UploadStaging *submit(const Batch &batch, int index, bool withOwner = false) {
+        if (batch.gt.empty()) return nullptr;
+        auto &slot = slots[index % slots.size()];
+        size_t objects = batch.gt.size() * sizeof(Object);
+        size_t ownerOffset = objects + batch.visiblePoints.size() * sizeof(int);
+        size_t bytes = ownerOffset + (withOwner ? batch.owner.size() * sizeof(float) : 0);
+        if (!slot || slot->capacity < bytes)
+            slot = make_unique<gpu::UploadStaging>(max(bytes * 2, size_t(256) * sizeof(Object)));
+        slot->waitHost();
+        std::copy_n(reinterpret_cast<const uint8_t *>(batch.gt.data()), objects, slot->host);
+        if (!batch.visiblePoints.empty())
+            std::copy_n(reinterpret_cast<const uint8_t *>(batch.visiblePoints.data()), ownerOffset - objects,
+                        slot->host + objects);
+        if (withOwner && !batch.owner.empty())
+            std::copy_n(reinterpret_cast<const uint8_t *>(batch.owner.data()), bytes - ownerOffset,
+                        slot->host + ownerOffset);
+        slot->submit(bytes);
+        return slot.get();
     }
 };
 struct Item {
@@ -63,13 +110,18 @@ struct Dataset {
     int nc = 0, nk = 17, dim = 3;
     YAML::Node cfg;
     Str masksDir;
-    bool hsvLut = false, uint8Input = false;
-    std::array<unique_ptr<gpu::ImageStaging>, 2> staging;
-    void enableAsyncUpload(int batch, int S) {
+    bool hsvLut = false, uint8Input = false, parallelVal = false;
+    std::array<unique_ptr<gpu::UploadStaging>, 2> staging;
+    // Called on the training thread before handing this slot to a CPU worker.
+    void waitImageSlot(int pos, int count) const {
+        auto &slot = staging[(pos / count) % 2];
+        if (slot) slot->waitHost();
+    }
+    void enableAsyncUpload(int batch, int S, bool deferredLoss) {
         uint8Input = true;
         size_t bytes = min(size_t(batch), train.size()) * (3 * S * S + 1);
         for (auto &slot : staging)
-            slot = make_unique<gpu::ImageStaging>(bytes);
+            slot = make_unique<gpu::UploadStaging>(bytes, deferredLoss);
     }
     struct Label {
         int cls;
@@ -79,6 +131,25 @@ struct Dataset {
         std::once_flag loaded;
         vector<Label> labels;
     };
+    struct ImageSlot {
+        std::once_flag loaded;
+        cv::Mat original;
+    };
+    // Keep the exact post-flip, post-resize pixels, before any random warp.
+    // Two mosaic sizes and four flip states can coexist for the same source.
+    struct TileSlot {
+        std::mutex mutex;
+        map<std::pair<int, int>, cv::Mat> views;
+    };
+    bool profileLoader = false, packPoints = false;
+    unique_ptr<TileSlot[]> tileCache;
+    std::atomic<size_t> tileBytes{0};
+    void enableTileCache(size_t bytes) {
+        tileCache = make_unique<TileSlot[]>(train.size());
+        tileBytes = bytes;
+    }
+    unique_ptr<ImageSlot[]> imageCache;
+    std::atomic<size_t> availableBytes{0};
     unique_ptr<LabelSlot[]> labelCache;
     unique_ptr<ImageLoader> loader;
     vector<Item> train, val;
@@ -172,14 +243,40 @@ struct Dataset {
                     items.push_back({e.path(), c});
             }
     }
-    void configureLoader(int workers, bool cacheLabels) {
+    void configureLoader(int workers, bool cacheLabels, size_t imageBytes = 0) {
         if (workers > 0)
             loader = make_unique<ImageLoader>(workers);
         if (cacheLabels && (task == "detect" || task == "pose" || task == "obb" || task == "segment")) {
             labelCache = make_unique<LabelSlot[]>(train.size());
+        }
+        if (imageBytes) {
+            imageCache = make_unique<ImageSlot[]>(train.size());
+            availableBytes = imageBytes;
+        }
+        if (labelCache || imageCache || tileCache)
             for (int i = 0; i < int(train.size()); ++i)
                 train[i].cacheIndex = i; // Travels with the item through epoch shuffles.
-        }
+    }
+    // Concurrent mosaic tiles may reference the same source. Publish only
+    // immutable decoded pixels and perform spatial transforms on private output.
+    cv::Mat readSource(const Item &item) {
+        if (!imageCache || item.cacheIndex < 0)
+            return io::readImage(item.file);
+        auto &slot = imageCache[item.cacheIndex];
+        cv::Mat decoded;
+        std::call_once(slot.loaded, [&] {
+            decoded = io::readImage(item.file);
+            size_t bytes = decoded.total() * decoded.elemSize();
+            size_t left = availableBytes.load(std::memory_order_relaxed);
+            while (left >= bytes && bytes > 0) {
+                if (availableBytes.compare_exchange_weak(left, left - bytes, std::memory_order_relaxed)) {
+                    slot.original = decoded;
+                    break;
+                }
+            }
+        });
+        if (!slot.original.empty()) return slot.original;
+        return decoded.empty() ? io::readImage(item.file) : decoded;
     }
     vector<Label> readLabels(const Item &item) const {
         vector<Label> labels;
@@ -262,23 +359,62 @@ struct Dataset {
         }
         return {&item, side, ox, oy, mirror, flipv, affine, zoom, M};
     }
-    void sample(const Tile &tile, int b, Batch &out, V &denseTargets, cv::Mat &canvas) const {
+    void sample(const Tile &tile, int b, Batch &out, V &denseTargets, cv::Mat &canvas) {
         const auto &[source, side, ox, oy, mirror, flipv, affine, zoom, M] = tile;
         const Item &item = *source;
         int S = out.S;
-        cv::Mat im = io::readImage(item.file);
-        require(!im.empty(), "invalid image " + paths::utf8(item.file));
-        if (mirror)
-            cv::flip(im, im, 1);
-        if (flipv)
-            cv::flip(im, im, 0);
-        float sc = side / float(max(im.rows, im.cols));
-        int W = max(1, int(round(im.cols * sc))), H = max(1, int(round(im.rows * sc)));
-        if (task == "classify")
-            W = H = side;
+        TileSlot *slot = tileCache && item.cacheIndex >= 0 ? &tileCache[item.cacheIndex] : nullptr;
+        auto key = std::make_pair(side, int(mirror) + 2 * int(flipv));
+        cv::Mat cached;
+        if (slot) {
+            std::lock_guard lock(slot->mutex);
+            auto found = slot->views.find(key);
+            if (found != slot->views.end()) cached = found->second;
+        }
+        if (profileLoader) {
+            ++out.stats.tiles;
+            out.stats.hits += !cached.empty();
+        }
+        cv::Mat im;
+        int W = cached.cols, H = cached.rows;
+        if (cached.empty()) {
+            auto start = profileLoader ? LoaderStats::Clock::now() : LoaderStats::Clock::time_point{};
+            im = readSource(item);
+            if (profileLoader)
+                out.stats.decode += std::chrono::duration<double, std::milli>(LoaderStats::Clock::now() - start).count();
+            require(!im.empty(), "invalid image " + paths::utf8(item.file));
+            if (mirror || flipv) {
+                int code = mirror && flipv ? -1 : (flipv ? 0 : 1);
+                if (imageCache && item.cacheIndex >= 0) {
+                    cv::Mat flipped;
+                    cv::flip(im, flipped, code);
+                    im = std::move(flipped);
+                } else
+                    cv::flip(im, im, code);
+            }
+            float sc = side / float(max(im.rows, im.cols));
+            W = max(1, int(round(im.cols * sc)));
+            H = max(1, int(round(im.rows * sc)));
+            if (task == "classify") W = H = side;
+        }
         int L = ox + (side - W) / 2, U = oy + (side - H) / 2;
         cv::Rect roi(L, U, W, H);
-        cv::resize(im, canvas(roi), {W, H});
+        if (!cached.empty()) cached.copyTo(canvas(roi));
+        else {
+            cv::resize(im, canvas(roi), {W, H});
+            if (slot) {
+                std::lock_guard lock(slot->mutex);
+                size_t bytes = size_t(W) * H * canvas.elemSize();
+                size_t left = tileBytes.load(std::memory_order_relaxed);
+                if (!slot->views.contains(key))
+                    while (left >= bytes) {
+                        if (tileBytes.compare_exchange_weak(left, left - bytes, std::memory_order_relaxed)) {
+                            slot->views.emplace(key, canvas(roi).clone());
+                            break;
+                        }
+                    }
+            }
+        }
         auto warp = [&](const cv::Mat &src, int interpolation, cv::Scalar border) {
             cv::Mat dst;
             if (perspective)
@@ -332,7 +468,7 @@ struct Dataset {
         }
         vector<Label> uncached;
         const vector<Label> *labels = &uncached;
-        if (item.cacheIndex >= 0) {
+        if (labelCache && item.cacheIndex >= 0) {
             auto &slot = labelCache[item.cacheIndex];
             std::call_once(slot.loaded, [&] { slot.labels = readLabels(item); });
             labels = &slot.labels;
@@ -353,6 +489,8 @@ struct Dataset {
             if (task == "segment" || task == "obb" || (task == "detect" && v.size() > 4)) {
                 vector<cv::Point2f> pts;
                 vector<cv::Point> poly;
+                if (task == "segment") poly.reserve(v.size() / 2);
+                if (task == "obb") pts.reserve(v.size() / 2);
                 float x0 = S, y0 = S, x1 = 0, y1 = 0;
                 float left = S, top = S, right = 0, bottom = 0;
                 for (int i = 0; i < int(v.size()); i += 2) {
@@ -367,7 +505,7 @@ struct Dataset {
                                           cv::saturate_cast<int>(floor((y - oy) / 4)));
                     if (affine)
                         clip(x, y);
-                    pts.emplace_back(x, y);
+                    if (task == "obb") pts.emplace_back(x, y);
                     x0 = min(x0, x);
                     y0 = min(y0, y);
                     x1 = max(x1, x);
@@ -402,7 +540,9 @@ struct Dataset {
                     out.masks.resize(off + m * m);
                     cv::Mat mask(m, m, CV_32F, out.masks.data() + off);
                     cv::Mat tile = mask(cv::Rect(ox / 4, oy / 4, side / 4, side / 4));
-                    cv::fillPoly(tile, vector<vector<cv::Point>>{poly}, 1);
+                    const cv::Point *points = poly.data();
+                    int vertices = int(poly.size());
+                    cv::fillPoly(tile, &points, &vertices, 1, 1);
                     if (affine && !cv::countNonZero(tile)) {
                         out.masks.resize(off);
                         continue;
@@ -457,8 +597,7 @@ struct Dataset {
         int n = min(count, int(list.size()) - pos);
         Batch out{n, S};
         if (staging[0] && &list == &train) {
-            // At most one batch is prefetched. The previous user of this
-            // slot has completed its blocking loss readback before reuse.
+            // BatchPrefetch has already waited for the previous host transfer.
             out.staging = staging[(pos / count) % 2].get();
             require(size_t(n) * (3 * S * S + 1) <= out.staging->capacity, "image staging too small");
         } else if (uint8Input)
@@ -502,10 +641,13 @@ struct Dataset {
 
         // Pixel and dense planes are disjoint. Variable-length GT and mask
         // vectors are private until the ordered merge below.
-        bool parallel = loader && &list == &train && n > 1;
+        bool parallel = loader && (&list == &train || parallelVal) && n > 1;
         vector<Batch> parts(parallel ? n : 0, Batch{1, S});
         auto prepare = [&](int b) {
             auto &part = parallel ? parts[b] : out;
+            auto start = profileLoader ? LoaderStats::Clock::now() : LoaderStats::Clock::time_point{};
+            double previous = part.stats.decode;
+            int first = int(part.gt.size());
             const auto &p = plans[b];
             cv::Mat im(S, S, CV_8UC3, cv::Scalar::all(114));
             for (int z = 0; z < p.count; ++z)
@@ -514,6 +656,24 @@ struct Dataset {
                 cv::Mat second(S, S, CV_8UC3, cv::Scalar::all(114));
                 sample(p.mix, b, part, out.dense, second);
                 cv::addWeighted(im, .5, second, .5, 0, im);
+            }
+            if (task == "segment") {
+                // Each worker owns one image plane. Small instances overwrite
+                // large ones after all mosaic and mixup objects are available.
+                int mh = (S / 4) * (S / 4);
+                auto dst = out.owner.data() + b * mh;
+                vector<pair<int, int>> order;
+                order.reserve(part.gt.size() - first);
+                for (int k = first; k < int(part.gt.size()); ++k) {
+                    cv::Mat mask(1, mh, CV_32F, part.masks.data() + size_t(k) * mh);
+                    order.emplace_back(k, cv::countNonZero(mask));
+                }
+                std::stable_sort(order.begin(), order.end(), [](auto &u, auto &v) { return u.second > v.second; });
+                for (const auto &e : order) {
+                    auto mask = part.masks.data() + size_t(e.first) * mh;
+                    for (int p = 0; p < mh; ++p)
+                        if (mask[p] > 0) dst[p] = e.first + 1;
+                }
             }
             if (p.hsv) {
                 cv::cvtColor(im, im, cv::COLOR_BGR2HSV);
@@ -533,6 +693,9 @@ struct Dataset {
                 }
                 cv::cvtColor(im, im, cv::COLOR_HSV2BGR);
             }
+            if (profileLoader)
+                part.stats.transforms += std::chrono::duration<double, std::milli>(
+                    LoaderStats::Clock::now() - start).count() - (part.stats.decode - previous);
             if (uint8Input) {
                 size_t size = size_t(S) * S * 3;
                 auto dst = (out.staging ? out.staging->host : out.pixels8.data()) + b * (size + 1);
@@ -548,6 +711,7 @@ struct Dataset {
             loader->run(n, prepare);
             size_t objects = 0, masks = 0;
             for (const auto &part : parts) {
+                out.stats += part.stats;
                 objects += part.gt.size();
                 masks += part.masks.size();
             }
@@ -562,27 +726,15 @@ struct Dataset {
                 out.masks.insert(out.masks.end(), part.masks.begin(), part.masks.end());
             } else
                 prepare(b);
-            if (task == "segment") {
-                // Upstream overlap_mask=True default (cfg/default.yaml): a per-image index mask where the owner of a
-                // pixel is the smallest-area instance covering it (data/utils.py polygons2masks_overlap rasterizes
-                // in area-descending order so smaller instances overwrite larger ones; area there = rasterized
-                // pixel count). Values = global GT index + 1; built after mosaic/mixup so merged objects of this
-                // image all compete, mirroring upstream where Format runs on the final merged instances.
-                int mh = (S / 4) * (S / 4), off = b * mh;
-                vector<pair<int, float>> order;
-                for (int k = first; k < int(out.gt.size()); k++) {
-                    float area = 0;
-                    for (int p = 0; p < mh; p++)
-                        area += out.masks[k * mh + p] > 0;
-                    order.push_back({k, area});
-                }
-                std::stable_sort(order.begin(), order.end(), [](auto &u, auto &v) { return u.second > v.second; });
-                for (auto &e : order)
-                    for (int p = 0; p < mh; p++)
-                        if (out.masks[e.first * mh + p] > 0)
-                            out.owner[off + p] = e.first + 1;
+            if (parallel && first && task == "segment") {
+                // Convert worker-local owner IDs to batch IDs. Zero means background.
+                int mh = (S / 4) * (S / 4);
+                auto dst = out.owner.data() + b * mh;
+                for (int p = 0; p < mh; ++p)
+                    if (dst[p] > 0) dst[p] += first;
             }
         }
+        if (packPoints) out.indexVisiblePoints(nk);
         return out;
     }
 };

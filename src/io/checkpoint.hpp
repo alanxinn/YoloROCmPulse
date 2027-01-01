@@ -12,6 +12,7 @@ struct State {
     float best = 1e30f, lossScale = 1;
     Str model, optimizer, data;
     Str rng;
+    int scaleGrowth = 0;
 };
 struct Slot {
     Str name;
@@ -49,6 +50,7 @@ inline void save(fs::path path, Graph &g, State state, bool full) {
     h << "{\"__metadata__\": {\"model\": " << quote(state.model) << ", \"data\": " << quote(state.data)
       << ", \"epoch\": \"" << state.epoch << "\", \"steps\": \"" << state.steps << "\", \"stale\": \""
       << state.stale << "\", \"best\": \"" << state.best << "\", \"scale\": \"" << state.lossScale
+      << "\", \"scale_growth\": \"" << state.scaleGrowth
       << "\", \"optimizer\": " << quote(state.optimizer) << ", \"rng\": " << quote(full ? state.rng : "")
       << "}";
     size_t off = 0;
@@ -90,6 +92,7 @@ inline State load(fs::path file, Graph *g = nullptr, bool full = true) {
     State s{m["epoch"].as<int>(),     m["steps"].as<int>(),   m["stale"].as<int>(),
             m["best"].as<float>(),    m["scale"].as<float>(), m["model"].as<Str>(),
             m["optimizer"].as<Str>(), m["data"].as<Str>(),    m["rng"].as<Str>()};
+    if (m["scale_growth"]) s.scaleGrowth = m["scale_growth"].as<int>();
     if (g)
         for (auto &a : slots(*g, full)) {
             auto d = cfg[a.name];

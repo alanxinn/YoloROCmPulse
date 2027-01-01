@@ -1,5 +1,8 @@
 set(GPU_ARCH gfx1100 CACHE STRING "HIP target architecture")
 add_library(yolo_backend INTERFACE)
+if(GPU_ARCH STREQUAL "gfx1100")
+  target_compile_definitions(yolo_backend INTERFACE YOLO_GFX1100_WMMA=1)
+endif()
 target_compile_definitions(yolo_backend INTERFACE
     YOLO_BACKEND_HEADER="core/backends/rocm/backend.hpp" __HIP_PLATFORM_AMD__=1)
 target_compile_options(yolo_backend INTERFACE

@@ -44,3 +44,39 @@ GPU_HD inline float similarityGrad(Box a, Box b, int i, bool rotated) {
     float e = expf(-distance.v);
     return -.5f * e * distance.d / sqrtf(fmaxf(1 - e, 1e-9f));
 }
+
+// Reverse the distance once for all five coordinates. Keep the Dual path
+// for near-singular covariances where cancellation dominates the determinant.
+GPU_HD inline void probIoUGrad(Box a, Box b, float *grad) {
+    float l, m, n;
+    covariance(b, l, m, n);
+    float c = cosf(a.a), s = sinf(a.a);
+    float u = (sq(a.w * c) + sq(a.h * s)) / 12, v = (sq(a.w * s) + sq(a.h * c)) / 12;
+    float r = (sq(a.w) - sq(a.h)) * s * c / 12;
+    float U = u + l, V = v + m, R = r + n, D = U * V - sq(R);
+    float detA = u * v - sq(r), detB = l * m - sq(n);
+    float rootAB = sqrtf(fmaxf(0, detA * detB));
+    if (D <= 1e-7f || detA <= 1e-4f * u * v || detB <= 1e-4f * l * m || rootAB <= 1e-9f) {
+        for (int q = 0; q < 5; ++q) grad[q] = similarityGrad(a, b, q, true);
+        return;
+    }
+    float x = a.x - b.x, y = a.y - b.y;
+    float t = .25f * (U * sq(y) + V * sq(x) - 2 * R * x * y) / D;
+    float denom = 4 * rootAB + 1e-7f, ratio = D / denom + 1e-7f;
+    float distance = t + .5f * logf(ratio);
+    if (distance <= 1e-7f) {
+        for (int q = 0; q < 5; ++q) grad[q] = 0;
+        return;
+    }
+    float e = expf(-distance), scale = -.5f * e / sqrtf(fmaxf(1 - e, 1e-9f));
+    float dD = (.5f / ratio) / denom - t / D;
+    float dA = -(D / denom) / ratio * (detB / rootAB) / denom;
+    float du = .25f * sq(y) / D + dD * V + dA * v;
+    float dv = .25f * sq(x) / D + dD * U + dA * u;
+    float dr = -.5f * x * y / D - 2 * (dD * R + dA * r);
+    grad[0] = scale * .5f * (V * x - R * y) / D;
+    grad[1] = scale * .5f * (U * y - R * x) / D;
+    grad[2] = scale * a.w / 6 * (du * sq(c) + dv * sq(s) + dr * s * c);
+    grad[3] = scale * a.h / 6 * (du * sq(s) + dv * sq(c) - dr * s * c);
+    grad[4] = scale * (2 * r * (dv - du) + dr * (u - v));
+}

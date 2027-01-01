@@ -10,7 +10,7 @@ param(
     [ValidateRange(1,100000)][int]$Epochs = 3,
     [ValidateRange(0,99999)][int]$SkipEpochs = 1,
     [ValidateRange(1,1000)][int]$Repeat = 1,
-    [ValidateSet('prefetch','gemm','tal','both','all','loader','pipeline','gpu','split','tune','stages','native','graph','hotspots','weightgrad')][string]$Compare = 'prefetch',
+    [ValidateSet('prefetch','gemm','tal','both','all','loader','pipeline','gpu','split','tune','stages','native','graph','hotspots','weightgrad','features','phase2','wmma','optimized')][string]$Compare = 'prefetch',
     [ValidateRange(1,1000000)][int]$SplitKBudget = 64,
     [ValidateRange(0,1000000)][int]$LayerInterval = 0,
     [ValidateRange(1,1024)][int[]]$BatchSizes = @(4,8,16,24,32,48,64),
@@ -19,6 +19,8 @@ param(
     [switch]$ProfileStages,
     [switch]$CheckData
 )
+$overrideLoaderWorkers = $PSBoundParameters.ContainsKey('LoaderWorkers')
+if ($Compare -eq 'wmma' -and $Amp -ne 'fp16') { throw 'WMMA comparison requires -Amp fp16' }
 if ($SkipEpochs -ge $Epochs) { throw 'SkipEpochs must be smaller than Epochs' }
 if ($Compare -eq 'tune' -and $CheckData) { throw 'Compare fingerprints at fixed batch size only' }
 
@@ -118,6 +120,10 @@ $cases = switch ($Compare) {
     'stages'   { 'bn-split'; 'input'; 'kernels'; 'graph' }
     'hotspots' { 'kernels'; 'workspace'; 'spatial' }
     'weightgrad' { 'spatial'; 'grouped'; 'budget' }
+    'features' { 'grouped'; 'gather'; 'compact'; 'shared'; 'combined' }
+    'phase2' { 'grouped'; 'gt'; 'reports'; 'transfers'; 'wave'; 'dx'; 'phase2-all' }
+    'wmma'     { 'phase2-all'; 'wmma-forward'; 'wmma-backward'; 'wmma-direct'; 'wmma-tuned' }
+    'optimized' { 'grouped'; 'defaults' }
     'native'   { 'kernels'; 'native' }
     'graph'    { 'kernels'; 'graph' }
 }
@@ -126,7 +132,7 @@ function Invoke-Train([string]$CaseName, [int]$Round, [int]$Size = $Batch, [int]
     if ($Compare -eq 'tune') { $name = "b$Size-w$Loaders-$Round" }
     $dir = Join-Path $runRoot $name
     $log = Join-Path $runRoot "$name.log"
-    $grouped = $CaseName -in @('grouped','budget')
+    $grouped = $Compare -in @('phase2','wmma') -or $CaseName -in @('grouped','budget','gather','compact','shared','combined')
     $spatial = $grouped -or $CaseName -eq 'spatial'
     $workspace = $spatial -or $CaseName -eq 'workspace'
     $stageTwo = $workspace -or $CaseName -in @('kernels','native','graph')
@@ -134,19 +140,39 @@ function Invoke-Train([string]$CaseName, [int]$Round, [int]$Size = $Batch, [int]
     $split = $stageOne -or $CaseName -in @('bn-split','bn-split-amp')
     $gpuCase = $split -or $CaseName -in @('loaded-tal','bn','backward','bn-backward')
     $threads = if ($gpuCase -or $CaseName -in @('parallel','loaded')) { $Loaders } else { 0 }
-    $args2 = $common + @("name=$name", "batch=$Size", "prefetch=$($CaseName -ne 'serial')",
+    $waveForward = $CaseName -like 'wmma-*'
+    $waveBackward = $CaseName -in @('wmma-backward','wmma-direct','wmma-tuned')
+    $tuned = $CaseName -eq 'wmma-tuned'
+    $args2 = $common + @("name=$name", "batch=$Size", 'nano_defaults=False', "prefetch=$($CaseName -ne 'serial')",
         "batched_gemm=$($gpuCase -or $CaseName -in @('gemm','both','parallel','loaded'))",
         "parallel_tal=$($gpuCase -or $CaseName -in @('tal','both'))",
         "loader_workers=$threads", "cache_labels=$($gpuCase -or $CaseName -eq 'loaded')",
         "parallel_bn=$($split -or $CaseName -in @('bn','bn-backward'))", "split_k=$split",
-        "amp_backward=$($CaseName -in @('backward','bn-backward','bn-split-amp'))")
+        "wave_forward=$waveForward", "wave_dx=$waveBackward", "wave_dw=$waveBackward",
+        "amp_backward=$($waveBackward -or $CaseName -in @('backward','bn-backward','bn-split-amp'))")
     # Pin both enabled and disabled options so earlier baselines stay comparable.
-    $budget = if ($CaseName -eq 'budget') { $SplitKBudget } else { 0 }
+    $budget = if ($CaseName -eq 'budget' -or $tuned) { $SplitKBudget } else { 0 }
     $args2 += @("hsv_lut=$stageOne","uint8_input=$stageOne","cache_weights=$stageOne",
         "async_upload=$stageTwo","direct_grad=$stageTwo","conv3x3=$stageTwo",
         "miopen_conv=$($CaseName -eq 'native')","hip_graph=$($CaseName -eq 'graph')",
         "reuse_workspace=$workspace","spatial3x3=$spatial","grouped_split_k=$grouped",
         "split_k_budget=$budget")
+    if ($Compare -eq 'features') {
+        $args2 += @("gather_upsample=$($CaseName -in @('gather','combined'))",
+            "compact_c2f=$($CaseName -in @('compact','combined'))",
+            "share_head_cols=$($CaseName -in @('shared','combined'))")
+    }
+    $phaseTwo = $waveForward -or $CaseName -eq 'phase2-all'
+    $args2 += @("async_gt=$($phaseTwo -or $CaseName -in @('gt','transfers'))",
+        "defer_loss=$($phaseTwo -or $CaseName -in @('reports','transfers'))",
+        "wave_bn=$($phaseTwo -or $CaseName -eq 'wave')",
+        "direct_dx3x3=$($CaseName -in @('dx','phase2-all','wmma-forward','wmma-direct','wmma-tuned'))",
+        "fused_bn=$tuned", "wave_stride2=$tuned", "padded3x3=$tuned", "transpose_dx=$tuned", "small_dx=$tuned",
+        'dx_max_channels=80', 'cache_images_mib=0')
+    if ($CaseName -eq 'defaults') {
+        $args2 = $common + @("name=$name", "batch=$Size")
+        if ($overrideLoaderWorkers) { $args2 += "loader_workers=$Loaders" }
+    }
     if ($LayerInterval -gt 0) { $args2 += "profile_layers=$LayerInterval" }
     Write-Host "==== $name  $Model  batch=$Size  amp=$Amp ===="
     $lines = & $yolo @args2 2>&1
@@ -158,6 +184,13 @@ function Invoke-Train([string]$CaseName, [int]$Round, [int]$Size = $Batch, [int]
             return
         }
         throw "Training failed ($rc). See $log"
+    }
+    if ($CaseName -eq 'defaults') {
+        $loader = Select-String -LiteralPath (Join-Path $dir 'args.yaml') -Pattern '^loader_workers: (\d+)$'
+        if (!$loader) { throw "Missing resolved loader_workers in $dir" }
+        $threads = [int]$loader.Matches[0].Groups[1].Value
+        $setting = Select-String -LiteralPath (Join-Path $dir 'args.yaml') -Pattern '^split_k_budget: (\d+)$'
+        if ($setting) { $budget = [int]$setting.Matches[0].Groups[1].Value }
     }
     $rows = @(Import-Csv (Join-Path $dir 'results.csv') -ErrorAction Stop)
     if ($rows.Count -ne $Epochs) { throw "Incomplete results in $dir" }
@@ -177,7 +210,8 @@ function Invoke-Train([string]$CaseName, [int]$Round, [int]$Size = $Batch, [int]
         GradNorm = $rows[-1].grad_norm
         Positives = $rows[-1].positives
         Steps = $rows[-1].steps
-        Overflows = @($lines | Where-Object { "$_" -match 'AMP overflow' }).Count
+        Retries = @($lines | Where-Object { "$_" -match 'AMP overflow, retrying' }).Count
+        Overflows = @($lines | Where-Object { "$_" -match 'AMP overflow, step skipped' }).Count
         NativeFallbacks = @($lines | Where-Object { "$_" -match 'MIOpen fallback' }).Count
         GroupedFallbacks = @($lines | Where-Object { "$_" -match 'Grouped Split-K fallback' }).Count
         SplitKBudget = $budget
@@ -194,8 +228,11 @@ if ($Compare -eq 'tune') {
             $r = Invoke-Train 'bn-split' $i $Size $Loaders
             if ($null -eq $r) { return }
             $r | Export-Csv $csv -NoTypeInformation -Append -Encoding UTF8
-            Write-Host ('{0:F2} images/s, {1} MiB, steps={2}, overflow={3}' -f $r.ImagesPerSec,$r.UsedMiB,$r.Steps,$r.Overflows)
-            if ($r.Overflows) { return }
+            Write-Host ('{0:F2} images/s, {1} MiB, steps={2}, retries={3}, skipped={4}' -f
+                        $r.ImagesPerSec,$r.UsedMiB,$r.Steps,$r.Retries,$r.Overflows)
+            if ($r.Overflows -or $r.NativeFallbacks -or $r.GroupedFallbacks) { return }
+            if ($i -eq 1) { $expectedSteps = $r.Steps }
+            if ($r.Steps -ne $expectedSteps) { return }
             $runs += $r.ImagesPerSec
         }
         $rates = @($runs | Sort-Object)
@@ -205,7 +242,7 @@ if ($Compare -eq 'tune') {
     $rank = @(foreach ($size in ($BatchSizes | Sort-Object -Unique)) {
         if ($size -le $Images) { Measure-Setting $size ([math]::Min($size,$LoaderWorkers)) }
     })
-    if (!$rank.Count) { throw 'No successful setting without overflow' }
+    if (!$rank.Count) { throw 'No comparable setting without overflow or fallback' }
     $best = $rank | Sort-Object ImagesPerSec -Descending | Select-Object -First 1
     foreach ($w in ($ThreadCounts | Sort-Object -Unique)) {
         if ($w -le $best.Batch -and $w -ne $best.LoaderWorkers) {
@@ -243,6 +280,10 @@ for ($round = 1; $round -le $Repeat; $round++) {
 }
 $results | Export-Csv (Join-Path $runRoot 'summary.csv') -NoTypeInformation -Encoding UTF8
 $results | Format-Table -AutoSize
+if (@($results | Where-Object { $_.Overflows -or $_.NativeFallbacks -or $_.GroupedFallbacks -or
+                               $_.Steps -ne $results[0].Steps }).Count) {
+    throw "Cannot compare runs with AMP overflow, kernel fallback or different update counts. See $runRoot"
+}
 $baseRate = 0
 foreach ($caseName in $cases) {
     $rates = @($results | Where-Object CaseName -eq $caseName | Select-Object -ExpandProperty ImagesPerSec | Sort-Object)

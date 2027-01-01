@@ -1,6 +1,74 @@
 #pragma once
 // Included by the ROCm backend with its error checks and memory pool in scope.
 namespace gpu {
+// Fused stride-one input gradient for dense, padded 3x3 convolutions.
+// One block owns 16x8 pixels and IC input channels. Stage eight output
+// channels and their one-pixel halo at a time instead of materializing dCol.
+template <int IC>
+__global__ void directInputGrad3x3(const float *__restrict__ weight, const float *__restrict__ dy,
+                                   float *__restrict__ dx, int ci, int co, int h, int w) {
+    static_assert(IC == 16 || IC == 32);
+    constexpr int OC = 8, channels = IC / 8, pitch = 18, plane = pitch * 10;
+    __shared__ float patch[OC][plane];
+    __shared__ float filters[OC][9][IC];
+    int ib = blockIdx.z / (ci / IC), ic = blockIdx.z % (ci / IC) * IC;
+    int left = blockIdx.x * 16, top = blockIdx.y * 8, t = threadIdx.x;
+    int px = t % 16, py = (t / 16) % 2, first = (t / 32) * channels;
+    int hw = h * w;
+    float sums[channels][4] = {};
+    for (int oc = 0; oc < co; oc += OC) {
+        for (int j = t; j < OC * plane; j += 256) {
+            int k = j / plane, pos = j % plane;
+            int y = top + pos / pitch - 1, x = left + pos % pitch - 1;
+            patch[k][pos] = unsigned(y) < unsigned(h) && unsigned(x) < unsigned(w)
+                                ? dy[((ib * co + oc + k) * h + y) * w + x] : 0.f;
+        }
+        for (int j = t; j < OC * IC * 9; j += 256) {
+            int k = j / (IC * 9), c = j / 9 % IC, d = j % 9;
+            filters[k][d][c] = weight[((oc + k) * ci + ic + c) * 9 + d];
+        }
+        __syncthreads();
+        // The derivative uses the opposite spatial offset from the forward
+        // cross-correlation. Each lane keeps four rows in registers.
+        #pragma unroll 1
+        for (int k = 0; k < OC; ++k) {
+            #pragma unroll
+            for (int d = 0; d < 9; ++d) {
+                int pos = (py + 2 - d / 3) * pitch + px + 2 - d % 3;
+                #pragma unroll
+                for (int c = 0; c < channels; ++c) {
+                    float f = filters[k][d][first + c];
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        sums[c][r] += f * patch[k][pos + r * 2 * pitch];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (left + px >= w) return;
+    #pragma unroll
+    for (int c = 0; c < channels; ++c) {
+        int base = (ib * ci + ic + first + c) * hw;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int y = top + py + 2 * r;
+            if (y < h) dx[base + y * w + left + px] += sums[c][r];
+        }
+    }
+}
+
+inline void inputGrad3x3(const float *weight, const float *dy, float *dx,
+                         int batch, int ci, int co, int h, int w) {
+    int ic = ci % 32 ? 16 : 32;
+    dim3 grid((w + 15) / 16, (h + 7) / 8, batch * (ci / ic));
+    if (ic == 32)
+        directInputGrad3x3<32><<<grid, 256>>>(weight, dy, dx, ci, co, h, w);
+    else
+        directInputGrad3x3<16><<<grid, 256>>>(weight, dy, dx, ci, co, h, w);
+    GPU(hipGetLastError());
+}
+
 class NativeConv {
     miopenTensorDescriptor_t x{}, w{}, y{};
     miopenConvolutionDescriptor_t conv{};

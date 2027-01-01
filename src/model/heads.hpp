@@ -1,7 +1,10 @@
 #pragma once
 
+inline T Network::towerTail(T x, const Str &p, int h, int out, float init) {
+    return g.raw(cv(x, p + ".1", h, 3), p + ".2", out, 1, 1, false, true, init);
+}
 inline T Network::tower(T x, Str p, int h, int out, float init) {
-    return g.raw(cv(cv(x, p + ".0", h, 3), p + ".1", h, 3), p + ".2", out, 1, 1, false, true, init);
+    return towerTail(cv(x, p + ".0", h, 3), p, h, out, init);
 }
 inline vector<T> Network::detect(vector<T> xs, Str p, bool one) {
     int ch = xs[0].c, R = e2e ? 1 : 16, c2 = max({16, ch / 4, 4 * R}), c3 = max(ch, min(nc, 100));
@@ -9,13 +12,24 @@ inline vector<T> Network::detect(vector<T> xs, Str p, bool one) {
     for (int i = 0; i < int(xs.size()); i++) {
         auto x = one ? xs[i].detached() : xs[i];
         Str b = p + (one ? ".one2one_cv" : ".cv"), j = "." + to_string(i);
-        auto box = tower(x, b + "2" + j, c2, 4 * R, 1);
-        Str name = b + "3" + j;
-        T cls;
+        Str boxName = b + "2" + j, name = b + "3" + j;
+        T box, cls;
         float bias = logf(5.f / nc / powf(640.f / (8 << i), 2));
-        if (legacy)
-            cls = tower(x, name, c3, nc, bias);
-        else {
+        // Preserve parameter creation order at initialization. Only legacy
+        // heads use the same dense 3x3 input for both branches.
+        if (legacy && g.shareHeadCols && g.train && !g.miopenConv &&
+            g.params.contains(name + ".0.conv.weight")) {
+            Graph::HeadColumns cols;
+            T boxFirst = g.conv(x, boxName + ".0", c2, 3, 1, true, false, &cols);
+            T clsFirst = g.conv(x, name + ".0", c3, 3, 1, true, false, &cols);
+            box = towerTail(boxFirst, boxName, c2, 4 * R, 1);
+            cls = towerTail(clsFirst, name, c3, nc, bias);
+        } else {
+            box = tower(x, boxName, c2, 4 * R, 1);
+            if (legacy)
+                cls = tower(x, name, c3, nc, bias);
+        }
+        if (!legacy) {
             T u = x;
             for (int z = 0; z < 2; z++) {
                 Str f = name + "." + to_string(z);

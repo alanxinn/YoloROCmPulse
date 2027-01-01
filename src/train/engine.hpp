@@ -20,28 +20,36 @@
 // loop; discarded prefetches (nothing is launched after the last batch, and a retry or error exit
 // leaves the try block, where the pending future is waited on and destroyed before the dataset
 // changes) never touch the main RNG. The destructor waits for a running worker, so exceptions
-// cannot unwind past a dangling Dataset reference. Disabled (default) leaves the serial path
+// cannot unwind past a dangling Dataset reference. Disabling prefetch leaves the serial path
 // untouched: the launch call site is guarded by enabled, so no thread is ever created.
 struct BatchPrefetch {
     Dataset &ds;
+    const vector<Item> &items;
     mt19937 &rng; // main training RNG; only the main thread touches it
     mt19937 work; // worker-private copy; snapshotted at launch, handed back at take
     std::future<Batch> pending;
     double workerMs = 0;
     TrainProfile *profile;
     bool enabled;
-    BatchPrefetch(Dataset &d, mt19937 &r, bool on, TrainProfile *prof)
-        : ds(d), rng(r), work(r), profile(prof), enabled(on) {}
+    BatchPrefetch(Dataset &d, mt19937 &r, bool on, TrainProfile *prof, bool validation = false)
+        : ds(d), items(validation ? d.val : d.train), rng(r), work(r), profile(prof), enabled(on) {}
     ~BatchPrefetch() { wait(); }
     void wait() {
         if (pending.valid())
             pending.wait();
     }
+    void rewind(const mt19937 &saved) {
+        // The worker owns the next batch's staging slot and private RNG.
+        // Consume its future before reusing either for the retry.
+        if (pending.valid()) pending.get();
+        rng = saved;
+    }
     void launch(int pos, int count, int S, bool aug) {
+        if (&items == &ds.train) ds.waitImageSlot(pos, count);
         work = rng;
         pending = std::async(std::launch::async, [this, pos, count, S, aug] {
             auto start = TrainProfile::Clock::now();
-            auto b = ds.batch(ds.train, pos, count, S, aug, work);
+            auto b = ds.batch(items, pos, count, S, aug, work);
             if (profile)
                 workerMs = TrainProfile::since(start);
             return b;
@@ -50,7 +58,8 @@ struct BatchPrefetch {
     Batch take(int pos, int count, int S, bool aug) {
         auto start = TrainProfile::Clock::now();
         if (!pending.valid()) {
-            auto b = ds.batch(ds.train, pos, count, S, aug, rng);
+            if (&items == &ds.train) ds.waitImageSlot(pos, count);
+            auto b = ds.batch(items, pos, count, S, aug, rng);
             if (profile)
                 profile->prepare += TrainProfile::since(start);
             return b;
@@ -99,7 +108,15 @@ struct Trainer {
             epochs = a.integer("epochs", 100), batch = a.integer("batch", 16);
         require(S >= 32 && S <= 4096 && S % 32 == 0 && epochs > 0 && batch > 0 && batch <= 1024,
                 "imgsz must be a multiple of 32, batch/epochs positive");
+        Str amp = a.get("amp", "True");
+        for (char &c : amp)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        require(set<Str>{"true", "false", "fp16", "fp32", "bf16", "1", "0"}.contains(amp), "unsupported amp");
+        int precision = amp == "true" || amp == "fp16" || amp == "1" ? 16 : amp == "bf16" ? 17 : 0;
+        if (!only) a.applyKernelDefaults(arch, S, batch, precision, dev.name, dev.arch);
         Dataset ds(base, data, task);
+        ds.packPoints = !only && task == "pose" && arch.info.end2end && a.flag("packed_rle");
+        ds.profileLoader = !only && a.flag("profile");
         ds.hsvLut = a.flag("hsv_lut", false);
         ds.uint8Input = a.flag("uint8_input", false);
         ds.hsv_h = a.real("hsv_h", ds.hsv_h);
@@ -124,18 +141,46 @@ struct Trainer {
         float frac = a.real("fraction", 1);
         require(frac > 0 && frac <= 1, "fraction must be in (0,1]");
         ds.train.resize(max<size_t>(1, round(ds.train.size() * frac)));
+        bool deferLoss = !only && a.flag("defer_loss");
         if (!only && a.flag("async_upload", false))
-            ds.enableAsyncUpload(batch, S);
+            ds.enableAsyncUpload(batch, S, deferLoss);
         int workers = a.integer("loader_workers", 0);
         require(workers >= 0, "loader_workers must be nonnegative");
-        if (!only)
-            ds.configureLoader(min({workers, batch, int(ds.train.size())}), a.flag("cache_labels", false));
+        int imageMiB = a.integer("cache_images_mib", 0);
+        require(imageMiB >= 0, "cache_images_mib must be nonnegative");
+        int tileMiB = a.integer("obb_tiles_mib", 0);
+        require(tileMiB >= 0, "obb_tiles_mib must be nonnegative");
+        if (!only && task == "obb" && tileMiB) ds.enableTileCache(size_t(tileMiB) << 20);
+        bool valPrefetch = a.flag("val_prefetch");
+        ds.parallelVal = valPrefetch;
+        if (!only || valPrefetch)
+            ds.configureLoader(min({workers, batch, int(only ? ds.val.size() : ds.train.size())}),
+                               !only && a.flag("cache_labels"), only ? 0 : size_t(imageMiB) << 20);
         auto sortedTrain = ds.train;
         mt19937 rng(seed);
         Graph g(dev, seed);
         g.groupedSplitK = a.flag("grouped_split_k", false);
         g.batchedGemm = a.flag("batched_gemm", g.groupedSplitK);
+        g.batchAttention = a.flag("batch_attention");
+        g.compactC3k2 = a.flag("compact_c3k2");
+        g.attentionTile = a.integer("attention_tile", 0);
+        require(g.attentionTile >= 0 && (!g.attentionTile || g.batchAttention),
+                "attention_tile requires batch_attention=True and a nonnegative tile size");
+        g.waveTile = a.integer("wave_tile", 0);
+        require(g.waveTile == 0 || g.waveTile == 16 || g.waveTile == 32, "wave_tile must be 0, 16 or 32");
         g.parallelBN = a.flag("parallel_bn", false);
+        g.waveBN = a.flag("wave_bn");
+        g.fusedBN = a.flag("fused_bn");
+        g.directDx3x3 = a.flag("direct_dx3x3");
+        g.dxMaxChannels = a.integer("dx_max_channels", 80);
+        require(g.dxMaxChannels > 0 && g.dxMaxChannels <= 80, "dx_max_channels must be in [1,80]");
+        g.waveForward = a.flag("wave_forward");
+        g.waveDw = a.flag("wave_dw");
+        g.waveDx = a.flag("wave_dx");
+        g.waveStride2 = a.flag("wave_stride2");
+        g.transposeDx = a.flag("transpose_dx");
+        g.smallDx = a.flag("small_dx");
+        g.padded3x3 = a.flag("padded3x3");
         g.ampBackward = a.flag("amp_backward", false);
         g.splitKBudget = a.integer("split_k_budget", 0);
         require(g.splitKBudget >= 0, "split_k_budget must be nonnegative");
@@ -146,6 +191,9 @@ struct Trainer {
         g.reuseWorkspace = a.flag("reuse_workspace", false);
         g.spatial3x3 = a.flag("spatial3x3", false);
         g.miopenConv = a.flag("miopen_conv", false);
+        g.gatherUpsample = a.flag("gather_upsample");
+        g.compactC2f = a.flag("compact_c2f");
+        g.shareHeadCols = a.flag("share_head_cols");
         Network net(g, arch, ds.nc, ds.nk, ds.dim);
         g.begin(false);
         auto init = g.tensor(1, 3, 64, 64, false);
@@ -175,12 +223,9 @@ struct Trainer {
         else
             require(file.extension() == ".yaml" || file.extension() == ".pt",
                     "model must be YAML, .pt, .ckpt or .safetensors");
-        Str amp = a.get("amp", "True");
-        for (char &c : amp)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        require(set<Str>{"true", "false", "fp16", "fp32", "bf16", "1", "0"}.contains(amp), "unsupported amp");
-        int precision = amp == "true" || amp == "fp16" || amp == "1" ? 16 : amp == "bf16" ? 17 : 0;
         Loss loss{g, ds};
+        loss.asyncMasks = a.flag("async_masks");
+        loss.obbGrad = a.flag("obb_grad");
         loss.parallelTal = a.flag("parallel_tal", false);
         loss.dlog = a.real("dlog", 1);
         loss.dgrad = a.real("dgrad", .5);
@@ -197,8 +242,11 @@ struct Trainer {
             double total = 0;
             g.precision = 0;
             loss.scale = 1;
+            BatchPrefetch prefetch(ds, rng, valPrefetch, nullptr, true);
             for (int j = 0; j < int(ds.val.size()); j += batch) {
-                auto b = ds.batch(ds.val, j, batch, S, false, rng);
+                auto b = prefetch.take(j, batch, S, false);
+                if (valPrefetch && j + batch < int(ds.val.size()))
+                    prefetch.launch(j + batch, batch, S, false);
                 g.begin(false);
                 auto p = net.forward(b.input(g));
                 auto report = loss.compute(p, b);
@@ -291,15 +339,16 @@ struct Trainer {
               lrf = a.real("lrf", .01f),
               // Upstream: warmup capped at min(warmup_epochs, epochs-1) epochs.
               warm = std::nearbyint(std::clamp(a.real("warmup_epochs", 3.f), 0.f, float(epochs - 1)) * nb);
+        LossScaler scaler(precision, g.ampBackward, task);
         if (resume) {
             require(state.optimizer == opt.kind, "optimizer mismatch");
             checkpoint::load(file, &g, true);
             opt.steps = state.steps;
+            scaler.restore(state.lossScale, state.scaleGrowth);
             std::istringstream stream(state.rng);
             require(bool(stream >> rng), "bad RNG in checkpoint");
         } else {
             state = {};
-            state.lossScale = precision == 16 ? 65536 : 1; // upstream GradScaler init_scale=2^16
             state.model = arch.id;
             state.data = data;
             state.optimizer = opt.kind;
@@ -322,7 +371,7 @@ struct Trainer {
              << (precision == 16 ? "fp16"
                  : precision     ? "bf16"
                                  : "fp32")
-             << endl;
+             << " loss_scale=" << scaler.value << endl;
         std::ofstream cfg(dir / (resume ? "resume.yaml" : "args.yaml"));
         YAML::Node opts;
         for (auto &[k, v] : a.v)
@@ -341,6 +390,12 @@ struct Trainer {
                 << ",grad_norm,positives,seconds,used_MiB" << endl;
         std::ofstream timings, hashes, layers;
         auto openReport = [&](std::ofstream &out, Str file, Str header) {
+            if (resume && fs::exists(dir / file)) {
+                std::ifstream old(dir / file);
+                Str previous;
+                if (std::getline(old, previous) && previous != header)
+                    file = "v2-" + file; // Avoid appending new fields to an earlier schema.
+            }
             out.open(dir / file, resume ? std::ios::app : std::ios::out);
             require(out.good(), "cannot open " + file);
             if (out.tellp() == 0)
@@ -349,19 +404,24 @@ struct Trainer {
         if (a.flag("profile", false))
             openReport(timings, "profile.csv",
                        "epoch,batches,images,train_ms,images_per_s,data_prepare_ms,prefetch_wait_ms,"
-                       "image_h2d_ms,forward_ms,loss_total_ms,tal_ms,backward_ms,optimizer_ema_ms,val_ms,save_ms");
+                       "image_h2d_ms,forward_ms,loss_total_ms,tal_ms,backward_ms,optimizer_ema_ms,mask_rank_ms,mask_loss_ms,rle_ms,"
+                       "val_ms,save_ms,decode_worker_ms,transform_worker_ms,tiles,tile_hits");
         if (a.flag("check_data", false))
             openReport(hashes, "batches.csv", "epoch,batch,images,objects,pixels,gt,dense,masks,owner");
         int sampleEvery = a.integer("profile_layers", 0);
         require(sampleEvery >= 0, "profile_layers must be nonnegative");
         if (sampleEvery)
             openReport(layers, "layers.csv",
-                       "epoch,batch,name,kind,n,channels,height,width,out_channels,kernel,stride,forward_ms,backward_ms");
+                       "epoch,batch,name,kind,n,channels,height,width,out_channels,kernel,stride,forward_ms,backward_ms,forward_path,"
+                       "dw_images,wmma_dw_images,dx_images,wmma_dx_images,column_bytes,scratch_bytes");
         // NaN recovery retry (upstream trainer.py:1144 _handle_nan_recovery): a non-finite
         // loss/gradient throws NonfiniteLoss; reload last.ckpt (weights+EMA+optimizer) and
         // retry the same epoch, max 3 attempts; first epoch / missing ckpt cannot recover.
         int nanAttempts = 0, startEpoch = state.epoch;
         bool aug = a.flag("augment", true);
+        bool asyncGT = a.flag("async_gt");
+        AnnotationUploads annotations;
+        float *reportBuffer = deferLoss ? g.persistent.alloc(1 + 2 * StepReports::limit, true) : nullptr;
         for (int ep = state.epoch; ep < epochs; ep++) {
             bool patienceStop = false;
             for (;;) {
@@ -389,11 +449,23 @@ struct Trainer {
                     int accum = 0;
                     double trainLoss = 0, norm = 0;
                     int positives = 0, updates = 0;
+                    StepReports reports{reportBuffer, trainLoss, positives};
+                    // Augmentation is deterministic from the pre-take RNG. Keep
+                    // just the window boundary, not a second copy of the images.
+                    mt19937 windowRng;
+                    double windowLoss = 0;
+                    int windowPositives = 0;
+                    bool replay = false;
                     auto lastPrint = started;
                     g.precision = precision;
                     g.zero();
                     for (int i = 0; i < nb; i++) {
                         int pos = i * batch;
+                        if (!accum && precision == 16 && !replay) {
+                            windowRng = rng;
+                            windowLoss = trainLoss;
+                            windowPositives = positives;
+                        }
                         // First batch (and any retry) has no pending worker and stays synchronous;
                         // each batch launches the next one only while itself being consumed, so a
                         // single-batch epoch never creates a thread and nothing launches after the
@@ -402,13 +474,15 @@ struct Trainer {
                         if (prefetch.enabled && i + 1 < nb)
                             // Prepare the next batch now so its CPU work overlaps this batch's GPU work.
                             prefetch.launch(pos + batch, batch, S, aug);
-                        g.begin(true, sampleEvery && i % sampleEvery == 0);
-                        loss.scale = opt.scale = state.lossScale;
+                        if (prof) prof->loader += b.stats;
+                        g.begin(true, !replay && sampleEvery && i % sampleEvery == 0, replay);
+                        loss.scale = opt.scale = scaler.value;
                         auto *span = prof ? prof->begin(TrainProfile::Upload) : nullptr;
                         auto input = b.input(g);
+                        auto *gtSlot = asyncGT ? annotations.submit(b, i, loss.asyncMasks) : nullptr;
                         if (prof)
                             span->stop.record();
-                        if (hashes.is_open()) {
+                        if (hashes.is_open() && !replay) {
                             // Compare actual normalized device inputs for both upload formats.
                             b.pixels = readgpu(input.x, input.size());
                             checkBatch(hashes, ep + 1, i + 1, b);
@@ -418,18 +492,24 @@ struct Trainer {
                         auto p = net.forward(input);
                         if (prof)
                             span->stop.record();
-                        auto report = loss.compute(p, b, prof);
+                        auto report = loss.compute(p, b, prof, gtSlot, reports.append(b.n));
                         trainLoss += report.value * b.n;
                         positives += report.positives;
                         if (prof)
                             span = prof->begin(TrainProfile::Backward);
                         g.back();
+                        if (gtSlot) gtSlot->finishUse();
                         if (prof)
                             span->stop.record();
                         if (g.traceLayers)
                             TrainProfile::writeLayers(layers, g, ep + 1, i + 1);
                         auto now = std::chrono::steady_clock::now();
-                        if (!i || now - lastPrint > std::chrono::seconds(45) || i + 1 == nb) {
+                        bool logBatch = !replay && (!i || now - lastPrint > std::chrono::seconds(45) || i + 1 == nb);
+                        if (reports.count && (logBatch || reports.count == StepReports::limit)) {
+                            reports.collect();
+                            if (prof) prof->collect();
+                        }
+                        if (logBatch) {
                             syncGPU();
                             now = std::chrono::steady_clock::now();
                             const auto used = gpu::usedMiB();
@@ -449,19 +529,33 @@ struct Trainer {
                             opt.lr = lr * min(1.f, float(ep * nb + i + 1) / max(1.f, warm));
                             if (prof)
                                 span = prof->begin(TrainProfile::OptimizerEMA);
-                            float gn = opt.step(accum);
-                            if (prof)
+                            float gn = opt.step(accum, reportBuffer ? &reports : nullptr);
+                            if (prof) {
                                 span->stop.record();
-                            accum = 0;
+                                // The norm readback completed earlier spans, but not
+                                // the optimizer kernels that were just submitted.
+                                if (reportBuffer) prof->collect(true);
+                            }
                             if (gn < 0) {
-                                state.lossScale = max(1.f, state.lossScale / 2);
-                                cerr << "AMP overflow, step skipped, scale=" << state.lossScale << endl;
+                                // step() drained deferred reports and cleared gradients
+                                // without changing parameters, optimizer slots or EMA.
+                                scaler.backoff();
+                                int first = i + 1 - accum;
+                                cerr << "AMP overflow, retrying epoch=" << ep + 1 << " batches=" << first + 1
+                                     << "-" << i + 1 << " scale=" << scaler.value << endl;
+                                prefetch.rewind(windowRng);
+                                trainLoss = windowLoss;
+                                positives = windowPositives;
+                                replay = true;
+                                accum = 0;
+                                i = first - 1;
                                 continue;
                             }
+                            replay = false;
+                            accum = 0;
                             norm += gn;
                             updates++;
-                            if (precision == 16 && opt.steps % 2000 == 0) // upstream GradScaler growth_interval=2000
-                                state.lossScale = min(65536.f, state.lossScale * 2);
+                            scaler.success();
                         }
                     }
                     syncGPU();
@@ -496,6 +590,8 @@ struct Trainer {
                     } else
                         state.stale++;
                     state.steps = opt.steps;
+                    state.lossScale = scaler.value;
+                    state.scaleGrowth = scaler.finiteSteps;
                     state.epoch = ep + 1;
                     std::ostringstream rr;
                     rr << rng;
@@ -544,6 +640,7 @@ struct Trainer {
                     require(state.epoch == ep && state.model == arch.id && state.optimizer == opt.kind && state.data == data,
                             "recovery checkpoint does not match current training run");
                     opt.steps = state.steps;
+                    scaler.restore(state.lossScale, state.scaleGrowth);
                     // Start from the smoothed weights. Advance the data RNG naturally to avoid replaying a bad batch.
                     for (auto &[name, p] : g.params)
                         if (p.ema)
